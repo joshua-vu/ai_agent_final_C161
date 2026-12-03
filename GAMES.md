@@ -147,6 +147,10 @@ phase) is an immediate loss.
   [Random Battles FAQ](https://www.smogon.com/forums/threads/questions-about-how-random-battles-formats-work-read-here.3712694/)
   to a drafted doubles team. Use
   `python -m agent --tournament --agent examples.llm_agent` to run it.
+- During doubles turns, the agent scores legal pairs using estimated damage, move order,
+  and incoming threats. Sonnet sees up to three CPU suggestions alongside the legal
+  menu. If Sonnet cannot choose in time, the agent uses the CPU's best legal pair.
+  A turn with exactly one legal pair uses zero model calls.
 - Requires a reachable Showdown websocket in environments that run this
   adapter (`GAMEAPI_POKEMON_SHOWDOWN_WS` on the gameapi deployment) — this
   starter has no way to detect or provision that itself.
@@ -168,12 +172,14 @@ The live AltruAgent player uses the checked-in Dex snapshot and can run without 
 npm ci --prefix scripts/pokemon_local --ignore-scripts
 python -m scripts.benchmark_pokemon --mode first --games 60 --workers 4
 python -m scripts.benchmark_pokemon --mode heuristic --games 12
+python -m scripts.benchmark_pokemon --mode tactical --games 120 --seed 6100 --workers 4
 python -m scripts.benchmark_pokemon --mode sonnet --games 4 --budget-usd 0.18 --max-calls 32 --sonnet-phases team_preview moving
 ```
 
-The `first` and `heuristic` modes use zero model credits. The first-choice policy
+The `first`, `heuristic`, and `tactical` modes use zero model credits. The first-choice policy
 measures a weak baseline against the damage-aware CPU. The heuristic policy is a
-CPU mirror for checking the simulator. The Sonnet mode uses the same decision code as
+CPU mirror for checking the simulator. Tactical mode uses the live agent's CPU battle
+policy with the benchmark CPU drafting and picking the lineup. Sonnet mode uses the same decision code as
 AltruAgent and plays against the CPU with a shared call ceiling, a completion token cap,
 and a conservative reservation against the estimated spend limit. It falls back to a
 local heuristic when budget or model validation prevents using a reply. Each game

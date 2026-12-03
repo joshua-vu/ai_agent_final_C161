@@ -171,6 +171,8 @@ class LLMAgent:
             return self._realtime_player(context).choose_action(state, context)
         self._remember(state)
         choice = self._action_choice(state)
+        if choice.kind == "doubles_turn" and len(choice.prompt.get("cpu_suggestions", ())) == 1:
+            return WithReasoning(choice.fallback(), "Played the only available action pair.")
         value, answer = self._ask(choice, state, context, counter="decision_calls")
         if value is None:
             self._log(f"[llm] {choice.kind}: FALLBACK to a default legal action (no valid model answer in time)")

@@ -407,6 +407,40 @@ def test_pokemon_normal_doubles_move():
     assert provider.prompt()["slots"][0]["options"][1]["move_id"] == "flareblitz"
 
 
+def test_pokemon_cpu_fallback_picks_super_effective_target_and_validates_pair():
+    legal = _doubles([_move("thunderbolt", [1, 2]), _move("tackle", [1, 2])], [PASS])
+    observation = {
+        "turn": 1,
+        "active_pokemon": [{"species": "Pikachu"}, None],
+        "opponent_active_pokemon": [
+            {"species": "Landorus-Therian"}, {"species": "Pelipper"},
+        ],
+    }
+    provider = FakeProvider(ProviderError("budget"), ProviderError("budget"))
+    decision = _agent(provider).choose_action(_state(legal, observation=observation), POKEMON)
+
+    assert decision.action == {
+        "type": "doubles_turn",
+        "slot_0": {"type": "move", "move_id": "thunderbolt", "target": 2},
+        "slot_1": {"type": "pass"},
+    }
+    assert provider.prompt()["cpu_suggestions"][0]["slot_0"] == {"option": 0, "target": 2}
+
+
+def test_pokemon_forced_action_pair_uses_no_model_call():
+    provider = FakeProvider()
+    legal = _doubles([_move("thunderbolt", [2])], [PASS])
+    observation = {
+        "active_pokemon": [{"species": "Pikachu"}, None],
+        "opponent_active_pokemon": [None, {"species": "Pelipper"}],
+    }
+
+    decision = _agent(provider).choose_action(_state(legal, observation=observation), POKEMON)
+
+    assert decision.action["slot_0"] == {"type": "move", "move_id": "thunderbolt", "target": 2}
+    assert provider.calls == []
+
+
 def test_pokemon_target_must_be_legal_and_targetless_moves_omit_it():
     provider = FakeProvider(
         _answer(slot_0={"option": 0, "target": 2}, slot_1={"option": 0, "target": None}),

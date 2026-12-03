@@ -118,7 +118,7 @@ def compact_choices(prompt: dict, phase: str) -> dict:
             else:
                 options.append([index, option["type"], option.get("species")])
         slots.append({"slot": slot["slot"], "force_switch": slot["force_switch"], "options": options})
-    return {
+    compact = {
         "slots": slots,
         "move_option_fields": ["option", "type", "move_id", "legal_targets", "pp"],
         "switch_option_fields": ["option", "type", "species"],
@@ -128,6 +128,13 @@ def compact_choices(prompt: dict, phase: str) -> dict:
             "Coordinate both actions and never assign the same reserve to both slots."
         ),
     }
+    if suggestions := prompt.get("cpu_suggestions"):
+        compact["cpu_suggestions"] = suggestions
+        compact["instructions"] += (
+            " CPU suggestions are ordered estimates from visible information. Consider the full legal menu, "
+            "opposing alternatives, and your endgame plan before choosing."
+        )
+    return compact
 
 
 class MatchKnowledge:

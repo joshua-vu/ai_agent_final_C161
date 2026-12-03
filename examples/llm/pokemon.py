@@ -20,6 +20,7 @@ from altruagent import GameState, LegalAction
 from examples import smoke_agent
 
 from .base import Choice, InvalidChoice, object_schema
+from .pokemon_tactics import rank_pairs
 
 
 def lineup_choice(action: LegalAction, state: GameState) -> Choice:
@@ -129,6 +130,17 @@ def doubles_choice(action: LegalAction, state: GameState) -> Choice:
             raise InvalidChoice("both slots cannot pass while a move or switch is available")
         return {"type": "doubles_turn", "slot_0": slot_0, "slot_1": slot_1}
 
+    ranked = []
+    observation = state.raw.get("observation")
+    if isinstance(observation, dict):
+        try:
+            ranked = rank_pairs(observation, slots)
+            if ranked:
+                fallback = build(ranked[0])
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError, ZeroDivisionError):
+            # Older or partial observations can still use the validated template fallback.
+            ranked = []
+
     return Choice(
         kind="doubles_turn",
         prompt={
@@ -144,6 +156,7 @@ def doubles_choice(action: LegalAction, state: GameState) -> Choice:
                 for number, slot in enumerate(slots)
             ],
             "target_legend": template.get("target_legend"),
+            "cpu_suggestions": ranked,
             "instructions": (
                 "For each of slot_0 and slot_1, pick one option index from that slot's options. "
                 "For a move whose targets list is non-empty, target must be one of those integers; "

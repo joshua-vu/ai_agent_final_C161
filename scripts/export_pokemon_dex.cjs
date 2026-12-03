@@ -7,12 +7,20 @@ const { version } = require("pokemon-showdown/package.json");
 const gen9 = Dex.forGen(9);
 const species = gen9.species.all().filter((entry) => entry.exists && entry.gen <= 9);
 const moves = gen9.moves.all().filter((entry) => entry.exists && entry.gen <= 9);
+const types = gen9.types.all().filter((entry) => entry.exists);
 const snapshot = {
   source: `pokemon-showdown@${version} (Gen 9)`,
-  species: Object.fromEntries(species.map((entry) => [entry.id, [entry.types, entry.baseStats.spe]])),
+  species: Object.fromEntries(species.map((entry) => [entry.id, [entry.types, entry.baseStats.spe, entry.baseStats]])),
   moves: Object.fromEntries(moves.map((entry) => [
     entry.id,
     [entry.type, entry.category, entry.basePower, entry.priority, entry.target, entry.accuracy],
+  ])),
+  effectiveness: Object.fromEntries(types.map((attack) => [
+    attack.name,
+    Object.fromEntries(types.map((defense) => [
+      defense.name,
+      gen9.getImmunity(attack.name, defense.name) ? 2 ** gen9.getEffectiveness(attack.name, defense.name) : 0,
+    ])),
   ])),
 };
 fs.writeFileSync(path.join(__dirname, "../examples/llm/pokemon_dex.json"), JSON.stringify(snapshot) + "\n");

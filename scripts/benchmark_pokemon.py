@@ -17,6 +17,7 @@ import httpx
 from dotenv import load_dotenv
 
 from altruagent import DecisionContext, GameState, LegalAction
+from examples.llm.pokemon import doubles_choice
 from examples.llm.pokemon_strategy import GAME_TYPE
 from examples.llm.providers import ANTHROPIC_BASE_URL, SONNET_MODEL, ProviderError, SonnetProvider
 from examples.llm_agent import LLMAgent
@@ -112,11 +113,18 @@ def match(seed: int, seat: int, mode: str, provider: SonnetProvider | None, phas
                     }
                 answer = event.pop("fallback")
                 count["decisions"] += 1
-                if player and event["phase"] in phases:
-                    phase = event["phase"]
+                phase = event["phase"]
+                if player and phase in phases or mode == "tactical" and phase == "moving":
                     state = GameState.from_mcp_state({
                         **event, "is_current_actor": True, "session_id": session, "status": "in_progress",
                     })
+                if mode == "tactical" and phase == "moving":
+                    legal = state.legal_actions[0]
+                    choice = doubles_choice(legal, state)
+                    if choice.prompt["cpu_suggestions"]:
+                        answer = choice.fallback()
+                        count["tactical_decisions"] += 1
+                elif player and phase in phases:
                     log.clear()
                     reply = player.choose_action(state, context)
                     if any("FALLBACK" in line for line in log):
@@ -140,7 +148,7 @@ def match(seed: int, seat: int, mode: str, provider: SonnetProvider | None, phas
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=("first", "heuristic", "sonnet"), default="heuristic")
+    parser.add_argument("--mode", choices=("first", "heuristic", "tactical", "sonnet"), default="heuristic")
     parser.add_argument("--games", type=int, default=20, help="Run each seed with both seats before moving to the next.")
     parser.add_argument("--seed", type=int, default=161)
     parser.add_argument("--workers", type=int, default=2)
@@ -173,7 +181,7 @@ def main() -> int:
                 result = future.result()
                 print(json.dumps({"mode": args.mode, **result}), flush=True)
                 outcomes[result["result"]] += 1
-                for key in ("decisions", "sonnet_decisions", "heuristic_by_design", "fallbacks", "repairs", "reached_limit"):
+                for key in ("decisions", "tactical_decisions", "sonnet_decisions", "heuristic_by_design", "fallbacks", "repairs", "reached_limit"):
                     totals[key] += result.get(key, 0)
         summary = {"mode": args.mode, "games": args.games, **dict(outcomes), **dict(totals)}
         if budget:

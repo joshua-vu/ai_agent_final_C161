@@ -147,7 +147,9 @@ function summary(mon, known = {}, own = false) {
     ability: own ? mon.getAbility().name : known.ability,
     revealed: true,
   };
-  if (own) Object.assign(info, { current_hp: mon.hp, max_hp: mon.maxhp, stats: mon.storedStats });
+  if (own) Object.assign(info, {
+    current_hp: mon.hp, max_hp: mon.maxhp, stats: mon.storedStats, active_turns: mon.activeTurns,
+  });
   return info;
 }
 
