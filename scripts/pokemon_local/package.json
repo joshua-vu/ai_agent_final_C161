@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "dependencies": {
+    "@smogon/calc": "0.12.0",
+    "pokemon-showdown": "0.11.11"
+  }
+}

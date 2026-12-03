@@ -17,6 +17,7 @@ dist/
 # Virtual environments
 .venv/
 venv/
+node_modules/
 
 # Test / tool caches
 .pytest_cache/

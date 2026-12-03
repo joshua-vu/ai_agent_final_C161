@@ -326,6 +326,43 @@ def test_pokemon_draft_pick():
     assert prompt["phase"] == "draft" and "Incineroar" in prompt["state"]
 
 
+def test_pokemon_strategy_carries_public_preview_and_revealed_moves_between_turns():
+    provider = FakeProvider(
+        _answer(bring=ROSTER[:4], leads=ROSTER[:2]),
+        _answer(slot_0={"option": 0, "target": 1}, slot_1={"option": 0, "target": 1}),
+        _answer(slot_0={"option": 0, "target": 1}, slot_1={"option": 0, "target": 1}),
+    )
+    agent = _agent(provider)
+    agent.choose_action(
+        _state(_lineup(), phase="team_preview", observation={
+            "your_roster": [{"species": "Incineroar", "moves": ["Stealth Rock", "Fake Out"]}],
+            "opponent_roster": [{"species": "Gholdengo"}, {"species": "Tornadus"}],
+        }),
+        POKEMON,
+    )
+    preview = json.loads(provider.prompt(0)["state"])
+    assert preview["your_roles"]["incineroar"]["hazards"] == ["stealthrock"]
+    assert preview["your_roles"]["incineroar"]["priority_attacks"] == ["fakeout"]
+
+    action = _doubles([_move("fakeout", [1])], [_move("grassyglide", [1])])
+    agent.choose_action(
+        _state(action, observation={
+            "team": [{"species": "Rillaboom", "moves": ["Grassy Glide"]}],
+            "opponent_team": {
+                "seen": {"species": "Gholdengo", "moves": ["Make It Rain"], "revealed": True},
+                "hidden": {"species": "Tornadus", "moves": ["Taunt"], "revealed": False},
+            },
+        }),
+        POKEMON,
+    )
+    agent.choose_action(_state(action, observation={"team": [{"species": "Rillaboom"}]}), POKEMON)
+    battle = json.loads(provider.prompt(2)["state"])
+    assert battle["preview_candidates_unseen"] == ["tornadus"]
+    assert battle["opponent_reveals"] == {"gholdengo": {"moves": ["makeitrain"]}}
+    assert battle["dex_moves_type_category_power_priority_target_accuracy"]["fakeout"][3] == 3
+    assert "Trick Room" in provider.calls[2]["messages"][0]["content"]
+
+
 def test_pokemon_lineup_uses_model_bring_and_leads():
     provider = FakeProvider(_answer(bring=["Urshifu", "Amoonguss", "Incineroar", "Tornadus"], leads=["Tornadus", "Urshifu"]))
 
@@ -729,6 +766,16 @@ def test_provider_from_env_defaults(monkeypatch):
 
     assert provider.model == providers.DEFAULT_OPENAI_MODEL == "gpt-4o-mini"
     assert str(provider._http.base_url).startswith(providers.DEFAULT_OPENAI_BASE_URL)
+
+
+def test_provider_from_env_routes_sonnet_to_native_anthropic(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", FAKE_KEY)
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://api.anthropic.com/v1/")
+    monkeypatch.setenv("OPENAI_MODEL", "claude-sonnet-5-5")
+    provider = provider_from_env()
+    assert isinstance(provider, providers.SonnetProvider)
+    assert provider.model == "claude-sonnet-5-5"
+    provider._http.close()
 
 
 def test_create_agent_without_key_fails_clearly(monkeypatch):

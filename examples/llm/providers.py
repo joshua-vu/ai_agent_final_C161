@@ -17,6 +17,8 @@ import httpx
 
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
+ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
+SONNET_MODEL = "claude-sonnet-5-5"
 REQUEST_TIMEOUT_SECONDS = 60.0
 
 
@@ -102,13 +104,58 @@ class OpenAIProvider:
         return data
 
 
+class SonnetProvider:
+    """Native Anthropic structured output with bounded, low-effort decisions."""
+
+    model = SONNET_MODEL
+
+    def __init__(
+        self, api_key: str, *, max_tokens: int = 512, transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self.max_tokens = max_tokens
+        self._http = httpx.Client(
+            base_url=ANTHROPIC_BASE_URL,
+            headers={"x-api-key": api_key, "anthropic-version": "2023-06-01"},
+            timeout=REQUEST_TIMEOUT_SECONDS,
+            transport=transport,
+        )
+
+    def complete_structured(
+        self, messages: list[dict], schema_name: str, schema: dict, *, timeout: float | None = None,
+    ) -> dict:
+        body = {
+            "model": self.model,
+            "max_tokens": self.max_tokens,
+            "system": "\n\n".join(message["content"] for message in messages if message["role"] == "system"),
+            "messages": [message for message in messages if message["role"] != "system"],
+            "output_config": {"effort": "low", "format": {"type": "json_schema", "schema": schema}},
+        }
+        extra = {"timeout": timeout} if timeout is not None else {}
+        try:
+            response = self._http.post("/messages", json=body, **extra)
+        except httpx.HTTPError as exc:
+            raise ProviderError(f"Sonnet request failed ({type(exc).__name__})") from None
+        if response.status_code != 200:
+            raise ProviderError(f"Sonnet request failed (HTTP {response.status_code})")
+        try:
+            data = response.json()
+            if data.get("stop_reason") in {"max_tokens", "refusal"}:
+                raise ProviderError(f"Sonnet stopped with {data['stop_reason']}")
+            answer = json.loads(next(block["text"] for block in data["content"] if block["type"] == "text"))
+        except (ValueError, KeyError, StopIteration, TypeError):
+            raise ProviderError("Sonnet did not return a structured response.") from None
+        if not isinstance(answer, dict):
+            raise ProviderError("Sonnet's reply was not a JSON object")
+        return answer
+
+
 def provider_from_env() -> LLMProvider:
     """``OPENAI_API_KEY`` (required), ``OPENAI_MODEL``, ``OPENAI_BASE_URL``."""
     api_key = os.environ.get("OPENAI_API_KEY")
     if not api_key:
         raise RuntimeError("OPENAI_API_KEY is not set — add it to your environment or the starter's .env.")
-    return OpenAIProvider(
-        api_key,
-        os.environ.get("OPENAI_MODEL") or DEFAULT_OPENAI_MODEL,
-        base_url=os.environ.get("OPENAI_BASE_URL") or DEFAULT_OPENAI_BASE_URL,
-    )
+    model = os.environ.get("OPENAI_MODEL") or DEFAULT_OPENAI_MODEL
+    base_url = os.environ.get("OPENAI_BASE_URL") or DEFAULT_OPENAI_BASE_URL
+    if model == SONNET_MODEL and base_url.rstrip("/") == ANTHROPIC_BASE_URL:
+        return SonnetProvider(api_key)
+    return OpenAIProvider(api_key, model, base_url=base_url)

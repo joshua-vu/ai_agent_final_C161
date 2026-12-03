@@ -76,7 +76,7 @@ from altruagent import (
     SendMessage,
     WithReasoning,
 )
-from examples.llm import hok, pokemon, redalert
+from examples.llm import hok, pokemon, pokemon_strategy, redalert
 from examples.llm.base import AdapterFactory, Choice, InvalidChoice, UnsupportedStructuredAction, object_schema
 from examples.llm.providers import LLMProvider, ProviderError, provider_from_env
 
@@ -160,6 +160,7 @@ class LLMAgent:
         self._round: int | None = None
         self._round_requests = 0
         self._round_ended = False
+        self._pokemon_knowledge = pokemon_strategy.MatchKnowledge()
         self.decision_calls = 0
         self.message_calls = 0
 
@@ -240,8 +241,28 @@ class LLMAgent:
     # -- shared ---------------------------------------------------------------------
 
     def _ask(self, choice: Choice, state: GameState, context: DecisionContext, *, counter: str):
+        system_prompt = _SYSTEM_PROMPT
+        shown_state = _state_json(state)
+        shown_choices = choice.prompt
+        observation = state.raw.get("observation")
+        if context.game_type == pokemon_strategy.GAME_TYPE and isinstance(observation, dict):
+            strategy = pokemon_strategy.STRATEGY.get(state.phase)
+            if strategy:
+                system_prompt += f"\n\nPokémon Doubles strategy: {strategy}"
+            if observation.keys() & {"available_cards", "your_roster", "team", "active_pokemon"}:
+                move_ids = {
+                    option["move_id"]
+                    for slot in choice.prompt.get("slots", ())
+                    for option in slot["options"]
+                    if option.get("move_id")
+                }
+                knowledge = self._pokemon_knowledge.context(
+                    observation, state.phase, agent_id=context.agent_id, move_ids=move_ids
+                )
+                shown_state = json.dumps(knowledge, ensure_ascii=False, separators=(",", ":"), default=str)
+                shown_choices = pokemon_strategy.compact_choices(choice.prompt, state.phase)
         messages = [
-            {"role": "system", "content": _SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             {
                 "role": "user",
                 "content": json.dumps(
@@ -250,9 +271,9 @@ class LLMAgent:
                         "your_seat": context.seat_position,
                         "phase": state.phase,
                         "decision": choice.kind,
-                        **choice.prompt,
+                        **shown_choices,
                         "recent_messages": self._transcript[-TRANSCRIPT_LIMIT:],
-                        "state": _state_json(state),
+                        "state": shown_state,
                     },
                     ensure_ascii=False,
                     default=str,

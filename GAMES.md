@@ -141,6 +141,12 @@ phase) is an immediate loss.
 
 ### Notes
 
+- The example LLM agent adds Pokémon-specific guidance for draft, Team Preview, and battle.
+  It remembers revealed opponents and uses a local Gen 9 Dex snapshot for move and species
+  facts. Its hazard, speed-control, and closer guidance adapts role ideas from the
+  [Random Battles FAQ](https://www.smogon.com/forums/threads/questions-about-how-random-battles-formats-work-read-here.3712694/)
+  to a drafted doubles team. Use
+  `python -m agent --tournament --agent examples.llm_agent` to run it.
 - Requires a reachable Showdown websocket in environments that run this
   adapter (`GAMEAPI_POKEMON_SHOWDOWN_WS` on the gameapi deployment) — this
   starter has no way to detect or provision that itself.
@@ -152,6 +158,39 @@ phase) is an immediate loss.
   that works for actual gameplay (creation/listing/cancellation still work
   over REST). `scripts/check_game.py` (the REST debug tool) cannot inspect
   a Pokémon match's live state for this reason.
+
+### Local practice and benchmarks
+
+From the repository root, install the pinned simulator and damage calculator for local practice.
+The live AltruAgent player uses the checked-in Dex snapshot and can run without Node.
+
+```bash
+npm ci --prefix scripts/pokemon_local --ignore-scripts
+python -m scripts.benchmark_pokemon --mode first --games 60 --workers 4
+python -m scripts.benchmark_pokemon --mode heuristic --games 12
+python -m scripts.benchmark_pokemon --mode sonnet --games 4 --budget-usd 0.18 --max-calls 32 --sonnet-phases team_preview moving
+```
+
+The `first` and `heuristic` modes use zero model credits. The first-choice policy
+measures a weak baseline against the damage-aware CPU. The heuristic policy is a
+CPU mirror for checking the simulator. The Sonnet mode uses the same decision code as
+AltruAgent and plays against the CPU with a shared call ceiling, a completion token cap,
+and a conservative reservation against the estimated spend limit. It falls back to a
+local heuristic when budget or model validation prevents using a reply. Each game
+reports model decisions, fallbacks, simulator repairs and results as JSON lines.
+Omit `--sonnet-phases` to test Sonnet in all three phases, including draft.
+Usage estimates use the API response's token counts. Claude Console handles billing.
+
+The harness uses a representative local card pool, snake draft, pick-four Team Preview,
+and Gen 9 Showdown doubles. It approximates the course format with a custom local
+battle rule. Practice games have a 40-turn cap and no server clock or Tera submission.
+Run a real AltruAgent Testing match to check the live integration.
+
+To regenerate the checked-in Dex snapshot with the simulator version pinned above:
+
+```bash
+NODE_PATH=scripts/pokemon_local/node_modules node scripts/export_pokemon_dex.cjs
+```
 
 ---
 
