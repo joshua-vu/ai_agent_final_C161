@@ -315,7 +315,11 @@ def test_no_legal_actions_is_a_clear_error():
 
 
 def test_pokemon_draft_pick():
-    observation = {"phase": "draft", "available_cards": [{"card_id": "b", "species": "Incineroar"}], "rosters": {}}
+    observation = {
+        "phase": "draft",
+        "available_cards": [{"card_id": "b", "species": "Incineroar", "level": 50}],
+        "rosters": {POKEMON.agent_id: [{"species": "Dragonite"}, {"species": "Garchomp"}]},
+    }
     provider = FakeProvider(_answer(action_id="draft_pick:b", reasoning_summary="Incineroar for Intimidate."))
 
     decision = _agent(provider).choose_action(_state(*_draft("a", "b"), phase="draft", observation=observation), POKEMON)
@@ -324,6 +328,7 @@ def test_pokemon_draft_pick():
     assert decision.reasoning_summary == "Incineroar for Intimidate."
     prompt = provider.prompt()
     assert prompt["phase"] == "draft" and "Incineroar" in prompt["state"]
+    assert json.loads(prompt["state"])["shared_weaknesses"]["Ice"] == 2
 
 
 def test_pokemon_strategy_carries_public_preview_and_revealed_moves_between_turns():
@@ -425,6 +430,58 @@ def test_pokemon_cpu_fallback_picks_super_effective_target_and_validates_pair():
         "slot_1": {"type": "pass"},
     }
     assert provider.prompt()["cpu_suggestions"][0]["slot_0"] == {"option": 0, "target": 2}
+
+
+def test_pokemon_type_matchups_cover_the_replay_immunity_and_spread_moves():
+    legal = _doubles([_move("scaleshot", [1, 2]), _move("earthquake", [])],
+                     [_move("freezedry", [1, 2]), _move("moonblast", [1, 2])])
+    observation = {
+        "turn": 5,
+        "active_pokemon": [{"species": "Dragonite"}, {"species": "Rotom-Wash", "ability": "Levitate"}],
+        "opponent_active_pokemon": [{"species": "Whimsicott"}, {"species": "Iron Hands"}],
+    }
+    provider = FakeProvider(_answer(slot_0={"option": 0, "target": 2}, slot_1={"option": 1, "target": 2}))
+    _agent(provider).choose_action(_state(legal, observation=observation), POKEMON)
+
+    slots = provider.prompt()["slots"]
+    assert slots[0]["options"][0][3][0] == [1, "OPPONENT Whimsicott", 0]
+    spread = {position: multiplier for position, _, multiplier in slots[0]["options"][1][5]}
+    assert spread == {1: 0.5, 2: 2, -2: 0}
+    assert slots[1]["options"][1][3][1] == [2, "OPPONENT Iron Hands", 2]
+
+
+def test_pokemon_cpu_handles_freeze_dry_water_exception():
+    legal = _doubles([_move("freezedry", [1, 2]), _move("icebeam", [1, 2])], [PASS])
+    observation = {
+        "active_pokemon": [{"species": "Iron Bundle"}, None],
+        "opponent_active_pokemon": [{"species": "Gyarados"}, {"species": "Rotom-Wash"}],
+    }
+    decision = _agent(FakeProvider(ProviderError("budget"), ProviderError("budget"))).choose_action(
+        _state(legal, observation=observation), POKEMON
+    )
+    assert decision.action["slot_0"] == {"type": "move", "move_id": "freezedry", "target": 1}
+
+
+def test_pokemon_preview_shows_attack_coverage_and_leaves_lineup_selection_to_sonnet():
+    own = [
+        {"species": species, "level": 50, "moves": moves}
+        for species, moves in zip(ROSTER, [
+            ["fakeout", "flareblitz"], ["woodhammer", "uturn"], ["closecombat"],
+            ["spore"], ["tailwind"], ["moonblast", "shadowball"],
+        ])
+    ]
+    observation = {
+        "your_roster": own,
+        "opponent_roster": [{"species": "Iron Hands", "moves": ["drainpunch"]}],
+    }
+    lineup = {"bring": ROSTER[:4], "leads": ROSTER[:2]}
+    provider = FakeProvider(_answer(**lineup))
+    decision = _agent(provider).choose_action(_state(_lineup(), phase="team_preview", observation=observation), POKEMON)
+    matchups = provider.prompt()["preview_matchups"]
+    assert matchups["opponents_in_column_order"] == ["ironhands"]
+    assert matchups["rows"]["Flutter Mane"][0][0][0] == "moonblast"
+    assert matchups["rows"]["Flutter Mane"][0][1] == ["drainpunch", 0]
+    assert decision.action == {"type": "select_lineup", **lineup}
 
 
 def test_pokemon_forced_action_pair_uses_no_model_call():
@@ -856,9 +913,9 @@ def test_pokemon_prompt_names_every_target_and_sends_the_integer_back():
     prompt = provider.prompt()
     slot_1_targets = prompt["slots"][1]["options"][0]["targets"]
     assert slot_1_targets == [
-        {"target": -1, "is": "ALLY dondozo — your OTHER active Pokémon (legal, but it hits your own side)"},
-        {"target": 1, "is": "OPPONENT hatterene"},
-        {"target": 2, "is": "OPPONENT cresselia"},
+        {"target": -1, "is": "ALLY dondozo — your OTHER active Pokémon (legal, but it hits your own side)", "effectiveness": 1.0},
+        {"target": 1, "is": "OPPONENT hatterene", "effectiveness": 0.25},
+        {"target": 2, "is": "OPPONENT cresselia", "effectiveness": 0.5},
     ]
     assert "target_options" not in prompt["slots"][1]["options"][0]
     for word in ("SELF", "ALLY", "OPPONENT"):

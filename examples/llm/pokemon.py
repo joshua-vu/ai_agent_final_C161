@@ -20,7 +20,8 @@ from altruagent import GameState, LegalAction
 from examples import smoke_agent
 
 from .base import Choice, InvalidChoice, object_schema
-from .pokemon_tactics import rank_pairs
+from .pokemon_strategy import SPREAD_TARGETS, _dex, attack_multiplier, showdown_id
+from .pokemon_tactics import preview_matchups, rank_pairs
 
 
 def lineup_choice(action: LegalAction, state: GameState) -> Choice:
@@ -37,9 +38,14 @@ def lineup_choice(action: LegalAction, state: GameState) -> Choice:
             raise InvalidChoice(f"leads must be 2 different species from bring {bring}, got {leads!r}")
         return {"type": "select_lineup", "bring": list(bring), "leads": list(leads)}
 
+    prompt = {"roster": roster, "instructions": template.get("instructions")}
+    observation = state.raw.get("observation")
+    if isinstance(observation, dict) and (matchups := preview_matchups(observation, roster)):
+        prompt["preview_matchups"] = matchups
+
     return Choice(
         kind="select_lineup",
-        prompt={"roster": roster, "instructions": template.get("instructions")},
+        prompt=prompt,
         schema=object_schema({"bring": species, "leads": species}),
         build=build,
         fallback=lambda: fallback,
@@ -73,20 +79,54 @@ def _describe_target(target_option: dict) -> str:
     return template.format(species=species, target=target_option.get("target"))
 
 
-def _prompt_option(option: dict) -> dict:
-    """A slot option as the model sees it: every legal target named.
+def _active_at(observation: dict, position: int) -> dict:
+    key = "opponent_active_pokemon" if position > 0 else "active_pokemon"
+    rows = observation.get(key)
+    index = abs(position) - 1
+    if position and isinstance(rows, list) and index < len(rows) and isinstance(rows[index], dict):
+        return rows[index]
+    return {}
 
-    Only the prompt changes — `build` still validates against GameAPI's own
-    numeric `targets`, and the integer is what gets sent back. A server too
-    old to send `target_options` gets the raw ints, as before.
-    """
-    target_options = option.get("target_options")
-    if option.get("type") != "move" or not isinstance(target_options, list):
+
+def _prompt_option(option: dict, observation: dict, slot: int) -> dict:
+    """Add matchup facts to the prompt without changing the legal target IDs."""
+    if option.get("type") != "move":
         return option
+    move_id = option["move_id"]
+    facts = _dex()["moves"].get(showdown_id(move_id))
+    category = facts[1] if facts else option.get("category")
+    attack_type = (facts[0] if facts else option.get("move_type")) if category in {"Physical", "Special"} else None
+    attacker = _active_at(observation, -slot - 1)
+
+    def matchup(position: int, target_option: dict) -> dict:
+        active = _active_at(observation, position)
+        defender = {"species": target_option.get("species"), **active}
+        described = {**target_option, "species": defender.get("species")}
+        result = {"target": position, "is": _describe_target(described)}
+        heals_ally = showdown_id(move_id) == "pollenpuff" and position < 0
+        if attack_type and position and not heals_ally and (value := attack_multiplier(move_id, attack_type, defender, attacker=attacker)) is not None:
+            result["effectiveness"] = value
+        return result
+
     shown = {k: v for k, v in option.items() if k not in ("targets", "target_options")}
-    shown["targets"] = [
-        {"target": t.get("target"), "is": _describe_target(t)} for t in target_options
-    ]
+    metadata = {row.get("target"): row for row in option.get("target_options") or () if isinstance(row, dict)}
+    shown["targets"] = []
+    for position in option.get("targets") or ():
+        target = metadata.get(position)
+        if target is None and _active_at(observation, position):
+            side = "opponent" if position > 0 else ("self" if position == -slot - 1 else "ally")
+            target = {"target": position, "side": side}
+        shown["targets"].append(matchup(position, target) if target is not None else position)
+
+    if attack_type and facts and facts[4] in SPREAD_TARGETS:
+        positions = (1, 2) if facts[4] == "allAdjacentFoes" else (1, 2, slot - 2)
+        affected = [
+            matchup(position, {"target": position, "side": "opponent" if position > 0 else "ally"})
+            for position in positions
+            if (mon := _active_at(observation, position)) and not mon.get("fainted")
+        ]
+        if affected:
+            shown["spread_matchups"] = [[row["target"], row["is"], row.get("effectiveness")] for row in affected]
     return shown
 
 
@@ -150,7 +190,8 @@ def doubles_choice(action: LegalAction, state: GameState) -> Choice:
                     "active": slot.get("active"),
                     "force_switch": slot.get("force_switch"),
                     "options": [
-                        {"option": index, **_prompt_option(option)} for index, option in enumerate(slot["options"])
+                        {"option": index, **_prompt_option(option, observation if isinstance(observation, dict) else {}, number)}
+                        for index, option in enumerate(slot["options"])
                     ],
                 }
                 for number, slot in enumerate(slots)

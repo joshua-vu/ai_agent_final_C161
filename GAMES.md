@@ -148,8 +148,10 @@ phase) is an immediate loss.
   to a drafted doubles team. Use
   `python -m agent --tournament --agent examples.llm_agent` to run it.
 - During doubles turns, the agent scores legal pairs using estimated damage, move order,
-  and incoming threats. Sonnet sees up to three CPU suggestions alongside the legal
-  menu. If Sonnet cannot choose in time, the agent uses the CPU's best legal pair.
+  and incoming threats. Sonnet sees the type multiplier on visible targets and up to
+  three CPU suggestions alongside the legal menu. At Team Preview, Sonnet also gets
+  a table of the strongest visible hits in each matchup. If Sonnet cannot choose a
+  doubles turn in time, the agent uses the CPU suggestion when the observation has enough information.
   A turn with exactly one legal pair uses zero model calls.
 - Requires a reachable Showdown websocket in environments that run this
   adapter (`GAMEAPI_POKEMON_SHOWDOWN_WS` on the gameapi deployment) — this

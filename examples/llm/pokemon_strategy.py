@@ -9,6 +9,13 @@ GAME_TYPE = "pokemon_vgc_doubles_draft"
 HAZARDS = {"stealthrock", "spikes", "stickyweb", "toxicspikes", "stoneaxe", "ceaselessedge"}
 REMOVAL = {"rapidspin", "mortalspin", "defog", "tidyup", "courtchange"}
 SPEED_CONTROL = {"tailwind", "trickroom", "icywind", "electroweb", "thunderwave", "stringshot", "bulldoze"}
+PIVOTS = {"uturn", "voltswitch", "flipturn", "partingshot", "chillyreception"}
+SPREAD_TARGETS = {"all", "allAdjacent", "allAdjacentFoes"}
+_IMMUNE_ABILITY = {
+    "levitate": "Ground", "flashfire": "Fire", "waterabsorb": "Water", "stormdrain": "Water",
+    "dryskin": "Water", "voltabsorb": "Electric", "lightningrod": "Electric",
+    "motordrive": "Electric", "sapsipper": "Grass", "eartheater": "Ground", "wellbakedbody": "Fire",
+}
 
 # Team roles and doubles support are adapted from PS_files/random_battles_faq.md.
 # The FAQ's random set, stat spread and level-generation rules do not govern this draft.
@@ -16,18 +23,23 @@ STRATEGY = {
     "draft": (
         "Draft a coherent doubles team. Balance physical and special pressure, defensive switches, "
         "and support like Fake Out, redirection, Protect and speed control. Find a potential closer "
-        "and identify hazard setters and removal. Treat hazards as situational; prefer roles that "
-        "work together and address the opposing roster."
+        "and a backup closer. Read the actual cards' levels, moves, items and abilities. Cover shared "
+        "weaknesses with useful pivots or resists; prioritize teams with a speed-control plan and "
+        "answers to strong opposing picks. Treat hazards and removal as matchup-dependent."
     ),
     "team_preview": (
         "Pick four with complementary roles and choose two coordinated leads. Opposing roster members "
-        "are candidates; their chosen four and leads are private. Plan a safe opening against several "
-        "likely leads. Identify the closer (fast attacker, priority user, or Trick Room attacker) "
-        "and any hazard setting/removal relevant to this matchup."
+        "are candidates; their chosen four and leads are private. Scan all six on both sides. Check "
+        "which opposing lead can score an immediate KO even after Fake Out or redirection. Bring "
+        "a safe switch-in and a developed answer to likely speed control and threats. Choose a primary "
+        "and backup closer; keep the primary in reserve if leading it exposes it to a likely check."
     ),
     "moving": (
-        "Plan both actions together. Preserve your best closer and useful switch-ins while key threats "
-        "are still unknown; take a reliable KO or strong position when offered. Judge effective move "
+        "Plan both actions together. Keep your closer in reserve while key checks remain; pivot to "
+        "a backup closer if the matchup changes. Scout unrevealed items and moves via safe pivots and "
+        "track confirmed reveals. When ahead, favor reliable KOs and keep useful reserves. When behind, "
+        "take a calculated risk if safer lines leave no path to win. Check the displayed attack "
+        "multipliers before picking targets and account for Encore after setup. Judge effective move "
         "order using priority, Tailwind, Trick Room, paralysis and boosts. Use Stealth Rock, Spikes or "
         "Sticky Web when expected switches or specific KO thresholds justify the turn; remove hazards "
         "when they threaten the remaining plan. Compare with immediate pressure, Protect, and speed "
@@ -64,11 +76,52 @@ def _species(mon: dict) -> str:
     return showdown_id(str(mon.get("species") or mon.get("name") or ""))
 
 
+def pokemon_types(mon: dict) -> tuple[str, ...]:
+    tera = mon.get("tera_type")
+    if mon.get("is_terastallized") and isinstance(tera, str) and tera.title() in _dex()["effectiveness"] and tera.title() != "Stellar":
+        return (tera.title(),)
+    facts = _dex()["species"].get(_species(mon))
+    types = mon.get("types") or (facts[0] if facts else ())
+    if isinstance(types, str):
+        types = [types]
+    return tuple(value.title() for value in types if isinstance(value, str))
+
+
+def ability_id(mon: dict) -> str:
+    return showdown_id(str(mon.get("ability") or ""))
+
+
+def attack_multiplier(
+    move_id: str, attack_type: str, defender: dict, *, attacker: dict | None = None,
+) -> float | None:
+    """Known type matchup, with select move-specific interactions and revealed abilities."""
+    chart = _dex()["effectiveness"]
+    kind = attack_type.title()
+    types = pokemon_types(defender)
+    if kind not in chart or not types:
+        return None
+    name = showdown_id(move_id)
+    user_ability = ability_id(attacker or {})
+    if user_ability not in {"moldbreaker", "teravolt", "turboblaze"} and _IMMUNE_ABILITY.get(ability_id(defender)) == kind:
+        return 0.0
+    factor = 1.0
+    for defense in types:
+        value = chart[kind].get(defense, 1)
+        if name == "freezedry" and defense == "Water":
+            value = 2
+        if name == "flyingpress":
+            value *= chart["Flying"].get(defense, 1)
+        if kind in {"Normal", "Fighting"} and defense == "Ghost" and user_ability in {"scrappy", "mindseye"}:
+            value = 1
+        factor *= value
+    return factor
+
+
 def _role_summary(mon: dict) -> dict:
     moves = _move_ids(mon)
     dex = _dex()
     summary = {}
-    for label, choices in (("hazards", HAZARDS), ("removal", REMOVAL), ("speed_control", SPEED_CONTROL)):
+    for label, choices in (("hazards", HAZARDS), ("removal", REMOVAL), ("speed_control", SPEED_CONTROL), ("pivot", PIVOTS)):
         matching = [move for move in moves if move in choices]
         if matching:
             summary[label] = matching
@@ -84,7 +137,7 @@ def _compact(mon: dict, fields: tuple[str, ...]) -> dict:
     return {key: mon[key] for key in fields if key in mon and mon[key] not in (None, "", [], {})}
 
 
-_CARD_FIELDS = ("card_id", "species", "types", "item", "ability", "moves", "base_speed")
+_CARD_FIELDS = ("card_id", "species", "types", "level", "item", "ability", "moves", "base_speed")
 _BATTLER = (
     "species", "current_hp_fraction", "current_hp", "max_hp", "status", "item", "ability", "types", "moves",
     "active", "fainted", "boosts", "stats", "level", "is_terastallized", "tera_type",
@@ -96,7 +149,7 @@ def _card_row(card: dict) -> list:
     facts = _dex()["species"].get(_species(card))
     return [
         card.get("card_id"), card.get("species"), card.get("types") or (facts[0] if facts else None),
-        card.get("item"), card.get("ability"), _move_ids(card), facts[1] if facts else None,
+        card.get("level"), card.get("item"), card.get("ability"), _move_ids(card), facts[1] if facts else None,
     ]
 
 
@@ -113,18 +166,28 @@ def compact_choices(prompt: dict, phase: str) -> dict:
             index = option["option"]
             if option["type"] == "move":
                 targets = option["targets"]
-                targets = [[target["target"], target["is"]] if isinstance(target, dict) else target for target in targets]
-                options.append([index, "move", option["move_id"], targets, option.get("current_pp")])
+                targets = [
+                    [target["target"], target["is"], target.get("effectiveness")]
+                    if isinstance(target, dict) else target for target in targets
+                ]
+                row = [index, "move", option["move_id"], targets, option.get("current_pp")]
+                if "spread_matchups" in option:
+                    row.append(option["spread_matchups"])
+                options.append(row)
             else:
                 options.append([index, option["type"], option.get("species")])
         slots.append({"slot": slot["slot"], "force_switch": slot["force_switch"], "options": options})
     compact = {
         "slots": slots,
-        "move_option_fields": ["option", "type", "move_id", "legal_targets", "pp"],
+        "move_option_fields": ["option", "type", "move_id", "legal_targets", "pp", "spread_matchups_if_any"],
+        "target_fields": ["position", "pokemon", "attack_multiplier"],
         "switch_option_fields": ["option", "type", "species"],
         "instructions": (
             "Choose an option index per slot. Copy its legal target number or use null if none. "
             "Positive targets are foes; negative targets are your own side. "
+            "Attack multipliers use visible types and known immunities: 0 is immune, below 1 is resisted, "
+            "above 1 is super effective. A null multiplier means unknown or a status move. "
+            "Spread matchup rows show affected positions; they do not require selecting a target. "
             "Coordinate both actions and never assign the same reserve to both slots."
         ),
     }
@@ -158,6 +221,12 @@ class MatchKnowledge:
             data["available_cards"] = list(map(_card_row, available))
             data["your_roster"] = list(map(_card_row, own))
             data["opponent_roster"] = list(map(_card_row, opposing))
+            if len(own) > 1:
+                weaknesses = {
+                    kind: sum((attack_multiplier("", kind, mon) or 0) > 1 for mon in own)
+                    for kind in dex["effectiveness"] if kind != "Stellar"
+                }
+                data["shared_weaknesses"] = {kind: count for kind, count in weaknesses.items() if count > 1}
         if phase == "team_preview":
             self.preview = tuple(dict.fromkeys(filter(None, map(_species, opposing))))
             data["card_fields"] = _CARD_FIELDS
