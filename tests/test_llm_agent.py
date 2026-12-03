@@ -782,6 +782,51 @@ def test_werewolf_night_action():
     assert provider.calls[0]["schema"]["properties"]["action_id"]["enum"] == ["0", "3"]
 
 
+def test_werewolf_seer_uses_verified_checks_for_night_and_day():
+    raw = _ww_raw(*_ww_actions(("0", "Investigate Player0"), ("3", "Investigate Player3")), sub_phase="night_seer")
+    raw["observation"] = "Your role: SEER\nYour investigations: Player0 is wolf"
+    provider = FakeProvider(_answer(action_id="3"))
+    agent = _agent(provider)
+    assert agent.choose_action(GameState.from_mcp_state(raw), WEREWOLF).action.action_id == "3"
+    assert provider.calls[0]["schema"]["properties"]["action_id"]["enum"] == ["3"]
+
+    raw = _ww_raw(*_ww_actions(("0", "Vote to eliminate Player0"), ("3", "Vote to eliminate Player3")))
+    raw["observation"] = "Your role: SEER\nYour investigations: Player0 is wolf"
+    decision = agent.choose_action(GameState.from_mcp_state(raw), WEREWOLF)
+    assert decision.action.action_id == "0"
+    assert len(provider.calls) == 1
+    assert all(secret not in decision.reasoning_summary.lower() for secret in ("seer", "wolf", "investigat"))
+
+
+def test_werewolf_reveal_timing_and_claim_evidence_use_live_state():
+    raw = _ww_raw(phase="messaging", messages=[
+        (0, 3, "Seer report: Player0 is villager"),
+        (1, 4, "Seer report: Player1 is wolf", [2]),
+    ])
+    raw["observation"] = "Your role: SEER\nYour investigations: Player0 is wolf"
+    raw["game_state"].update(day=2, alive=[f"Player{i}" for i in range(5)], dead=[
+        {"player": "Player5", "role": "villager"}, {"player": "Player6", "role": "villager"},
+    ])
+    provider = FakeProvider(ProviderError("unavailable"), ProviderError("unavailable"))
+    result = _agent(provider).choose_message(GameState.from_mcp_state(raw), WEREWOLF)
+    info = provider.prompt()["werewolf_strategy"]
+    assert info["seer_claims"] == [{"seat": 3, "checks": {"0": "villager"}, "contradictions": [0],
+                                   "matches_revealed_roles": []}]
+    assert info["reveal_assessment"]["recommendation"] == "reveal"
+    assert result.content == "Seer report: Player0 is wolf" and result.recipients == []
+
+
+def test_werewolf_wolf_night_fallback_prioritizes_a_credible_claimant():
+    raw = _ww_raw(*_ww_actions(("0", "Kill Player0"), ("3", "Kill Player3"), ("4", "Kill Player4")),
+                  sub_phase="night_wolf", messages=[(0, 3, "I am the seer. Player4 is villager")])
+    raw["observation"] = "Your role: WOLF\nYour fellow wolves: Player1"
+    raw["game_state"]["alive"] = [f"Player{i}" for i in range(5)]
+    provider = FakeProvider(ProviderError("unavailable"), ProviderError("unavailable"))
+    decision = _agent(provider).choose_action(GameState.from_mcp_state(raw), WEREWOLF)
+    assert decision.action.action_id == "3"
+    assert provider.prompt()["werewolf_strategy"]["tie_can_enable_night_parity"] is True
+
+
 def test_werewolf_day_vote_including_abstain_option():
     provider = FakeProvider(_answer(action_id="4", reasoning_summary="I voted for Player4; their votes are suspicious."))
     state = _ww(*_ww_actions(("0", "Vote to lynch Player0"), ("4", "Vote to lynch Player4"), ("7", "Abstain")))

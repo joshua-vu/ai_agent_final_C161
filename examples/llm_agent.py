@@ -77,7 +77,7 @@ from altruagent import (
     SendMessage,
     WithReasoning,
 )
-from examples.llm import hok, pokemon, pokemon_draft, pokemon_strategy, redalert
+from examples.llm import hok, pokemon, pokemon_draft, pokemon_strategy, redalert, werewolf
 from examples.llm.base import AdapterFactory, Choice, InvalidChoice, UnsupportedStructuredAction, object_schema
 from examples.llm.providers import LLMProvider, ProviderError, provider_from_env
 
@@ -177,6 +177,11 @@ class LLMAgent:
             return self._realtime_player(context).choose_action(state, context)
         self._remember(state)
         choice = self._action_choice(state, context)
+        info = choice.prompt.get("werewolf_strategy", {})
+        if info.get("engine_phase") == "day_vote" and len(choice.prompt["legal_actions"]) == 1:
+            selected = choice.prompt["legal_actions"][0]["action_id"]
+            if selected.isdecimal() and int(selected) in info.get("verified_living_wolves", []):
+                return WithReasoning(choice.fallback(), "I voted for the strongest elimination target.")
         if choice.kind == "doubles_turn" and len(choice.prompt.get("cpu_suggestions", ())) == 1:
             action = choice.fallback()
             self._stage_protect(state, action)
@@ -216,6 +221,11 @@ class LLMAgent:
             raise InvalidChoice("choose_action was called with no legal actions.")
         templates = [action for action in state.legal_actions if _is_template(action)]
         if not templates:
+            if context.game_type == werewolf.GAME_TYPE and (info := werewolf.assess(state.raw, self._transcript)):
+                candidates = werewolf.action_candidates(state.legal_actions, info)
+                choice = _discrete_choice(candidates)
+                return replace(choice, prompt={**choice.prompt, "werewolf_strategy": info},
+                               fallback=lambda: werewolf.fallback_action(candidates, info))
             choice = _discrete_choice(state.legal_actions)
             view = state.raw.get("observation")
             if context.game_type == pokemon_strategy.GAME_TYPE and state.phase == "draft" and isinstance(view, dict):
@@ -289,8 +299,11 @@ class LLMAgent:
         choice = _message_choice(state, requests_left=MESSAGE_REQUESTS_PER_ROUND - self._round_requests)
         value, _ = self._ask(choice, state, context, counter="message_calls")
         if value is None:
-            self._log("[llm] message: FALLBACK to ending the discussion round (no valid model answer in time)")
-            value = TERMINATE_MESSAGING
+            report = ""
+            if context.game_type == werewolf.GAME_TYPE and self._round_requests == 1:
+                report = werewolf.reveal_message(werewolf.assess(state.raw, self._transcript))
+            self._log("[llm] message: FALLBACK after no valid model answer")
+            value = SendMessage(report) if report else TERMINATE_MESSAGING
         if value is TERMINATE_MESSAGING:
             self._round_ended = True
             self._log("[llm] message: ended the discussion round")
@@ -306,6 +319,10 @@ class LLMAgent:
         shown_state = _state_json(state)
         shown_choices = choice.prompt
         observation = state.raw.get("observation")
+        if context.game_type == werewolf.GAME_TYPE:
+            system_prompt += f"\n\nWerewolf strategy: {werewolf.STRATEGY}"
+            if choice.kind == "message" and (info := werewolf.assess(state.raw, self._transcript)):
+                shown_choices = {**shown_choices, "werewolf_strategy": info}
         if context.game_type == pokemon_strategy.GAME_TYPE and isinstance(observation, dict):
             strategy = pokemon_strategy.STRATEGY.get(state.phase)
             if strategy:

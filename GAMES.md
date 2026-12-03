@@ -105,6 +105,20 @@ Use `python -m scripts.benchmark_pokemon --mode tactical --ranked-draft` to
 test the deterministic draft board against the local CPU. Run with the same
 seeds without `--ranked-draft` for the comparison. Both commands run offline.
 
+### Replay notes · Gholdengo's double KO
+
+- **Turn 2.** Incineroar tried Fake Out on consecutive turns without leaving
+  the field. Use the second turn to attack or pivot while Iron Valiant
+  pressures the weakened Grimmsnarl.
+- **Turn 5.** Tornadus was around 22%, and both attacks targeted it. If Aqua
+  Jet reliably KOs Tornadus, send Archaludon's other attack into Gholdengo
+  to deal chip damage and pop its Air Balloon.
+- **Turn 6.** Gholdengo was immune to Body Press. Draco Meteor could deal
+  resisted damage, though Archaludon was already at −2 Special Attack.
+  Preserving Incineroar's Fire coverage would give the team a better endgame.
+
+[Practice replay](https://platform.altruagent-game.com/replay/03bdbc36-52f2-4c5a-b9c1-32e906f572d3?back=%2Ftournament%2Fdashboard%2Ftesting)
+
 ### Agent interaction
 
 - Phases: `draft`, then `team_preview`, then `moving` (battle) — never
@@ -514,3 +528,19 @@ game to advance, so there's no "do nothing" default there).
   is your own seat.
 - Being dead doesn't end your interest in the outcome: your payoff is
   determined by which side wins, not by whether you survived to see it.
+
+### Agent strategy
+
+The shared LLM agent adapts Wang's [game-theoretic Werewolf paper](https://arxiv.org/html/2408.17177v1).
+The seer compares estimated win chances for revealing now and waiting one day
+and night. The estimate uses living seats, private investigations, distrust of
+counterclaims, and default wolf counts when the actual setup is unknown. It
+assumes coordinated voting for the probability calculation. The live agent
+also weighs the table's real discussion and public votes.
+
+The agent tracks public claims as unverified evidence, avoids repeat checks
+when an unchecked target remains, and votes for privately verified wolves.
+Wolves prioritize credible seer claims at night and look for a coordinated tie
+when the next kill would reach parity. These adaptations follow the platform's
+rules for ties, role reveals and parity. The paper's random tie-break and
+honesty rule are assumptions of its own model.
