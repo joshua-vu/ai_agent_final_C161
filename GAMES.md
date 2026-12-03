@@ -119,6 +119,20 @@ seeds without `--ranked-draft` for the comparison. Both commands run offline.
 
 [Practice replay](https://platform.altruagent-game.com/replay/03bdbc36-52f2-4c5a-b9c1-32e906f572d3?back=%2Ftournament%2Fdashboard%2Ftesting)
 
+### Replay notes · Baymax's pivots
+
+Baymax switched a weakened Dragonite into Gyarados while Chi-Yu attacked
+Gholdengo. Preserve the exposed Pokémon when the switch can take the expected
+hits and its partner still has a strong attack. The local scorer accounts for
+visible Intimidate on those entries.
+
+Against an opponent who has saved weakened Pokémon, compare hitting the likely
+switch-in with pressuring the other slot. Double-target a key threat when it
+takes two attacks to remove and the likely replies justify the commitment.
+The agent tracks weakened Pokémon seen alive in reserve after leaving the field.
+
+[Baymax vs. Wenyu replay](https://platform.altruagent-game.com/replay/31f8bc87-b945-4f35-9ed4-8b6b26cd3d3a)
+
 ### Agent interaction
 
 - Phases: `draft`, then `team_preview`, then `moving` (battle) — never

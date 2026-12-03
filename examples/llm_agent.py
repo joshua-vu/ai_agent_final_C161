@@ -79,6 +79,7 @@ from altruagent import (
 )
 from examples.llm import hok, pokemon, pokemon_draft, pokemon_strategy, redalert, werewolf
 from examples.llm.base import AdapterFactory, Choice, InvalidChoice, UnsupportedStructuredAction, object_schema
+from examples.llm.pokemon_tactics import OpponentPivots
 from examples.llm.providers import LLMProvider, ProviderError, provider_from_env
 
 # Structured-action adapters, by template type. A future game that needs one
@@ -162,6 +163,7 @@ class LLMAgent:
         self._round_requests = 0
         self._round_ended = False
         self._pokemon_knowledge = pokemon_strategy.MatchKnowledge()
+        self._opponent_pivots = OpponentPivots()
         self._pending_protect: tuple[int, frozenset[str]] | None = None
         self._last_protect: tuple[int, frozenset[str]] | None = None
         self._active_turn: int | None = None
@@ -257,7 +259,8 @@ class LLMAgent:
                 self._newly_active = (carried | entered) & species
                 self._active_species, self._active_turn = species, turn
             return factory(templates[0], state, opponent_preview=self._pokemon_knowledge.preview,
-                           recent_protect=recent, newly_active=self._newly_active if turn == self._active_turn else frozenset())
+                           recent_protect=recent, newly_active=self._newly_active if turn == self._active_turn else frozenset(),
+                           weakened_switches=self._opponent_pivots.observe(view) if isinstance(view, dict) else 0)
         return factory(templates[0], state)
 
     def on_action_result(self, result: dict, context: DecisionContext) -> None:

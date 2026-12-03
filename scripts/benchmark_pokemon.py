@@ -20,7 +20,7 @@ from altruagent import DecisionContext, GameState, LegalAction
 from examples.llm.pokemon import doubles_choice
 from examples.llm.pokemon_draft import draft_board
 from examples.llm.pokemon_strategy import GAME_TYPE, _species
-from examples.llm.pokemon_tactics import preview_matchups
+from examples.llm.pokemon_tactics import OpponentPivots, preview_matchups
 from examples.llm.providers import ANTHROPIC_BASE_URL, SONNET_MODEL, ProviderError, SonnetProvider
 from examples.llm_agent import LLMAgent
 
@@ -101,6 +101,7 @@ def match(
     count = Counter()
     failures = Counter()
     opponent_preview = ()
+    opponent_pivots = OpponentPivots()
     started = time.monotonic()
     child_env = {key: value for key, value in os.environ.items() if key in {"PATH", "NODE_PATH", "SYSTEMROOT"}}
     with subprocess.Popen(
@@ -141,7 +142,8 @@ def match(
                     })
                 if mode == "tactical" and phase == "moving":
                     legal = state.legal_actions[0]
-                    choice = doubles_choice(legal, state, opponent_preview=opponent_preview)
+                    choice = doubles_choice(legal, state, opponent_preview=opponent_preview,
+                                            weakened_switches=opponent_pivots.observe(event["observation"]))
                     if choice.prompt["cpu_suggestions"]:
                         answer = choice.fallback()
                         count["tactical_decisions"] += 1

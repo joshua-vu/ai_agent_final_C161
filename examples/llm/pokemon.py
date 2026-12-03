@@ -139,6 +139,7 @@ def _prompt_option(option: dict, observation: dict, slot: int) -> dict:
 def doubles_choice(
     action: LegalAction, state: GameState, *, opponent_preview: tuple[str, ...] = (),
     recent_protect: frozenset[str] = frozenset(), newly_active: frozenset[str] = frozenset(),
+    weakened_switches: int = 0,
 ) -> Choice:
     fallback = smoke_agent.choose_action(state, None)  # validates the template
     template = action.input["action"]
@@ -185,7 +186,8 @@ def doubles_choice(
     if isinstance(observation, dict):
         try:
             ranked = rank_pairs(observation, slots, opponent_preview=opponent_preview,
-                                recent_protect=recent_protect, newly_active=newly_active)
+                                recent_protect=recent_protect, newly_active=newly_active,
+                                weakened_switches=weakened_switches)
             if ranked:
                 fallback = build(ranked[0])
                 replies = {
@@ -198,6 +200,8 @@ def doubles_choice(
                         for mon in observation.get("opponent_active_pokemon") or ()
                     ],
                 }
+                if weakened_switches:
+                    replies["observed_low_hp_switches"] = weakened_switches
         except (AttributeError, IndexError, KeyError, TypeError, ValueError, ZeroDivisionError):
             # Older or partial observations can still use the validated template fallback.
             ranked = []

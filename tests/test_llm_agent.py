@@ -634,6 +634,76 @@ def test_pokemon_cpu_prepares_for_a_revealed_switch_in():
     ]
 
 
+def test_pokemon_cpu_pivots_one_slot_without_giving_up_its_partner_attack():
+    legal = _doubles([_move("extremespeed", [1, 2]), _switch("Gyarados")],
+                     [_move("darkpulse", [1, 2])])
+    observation = {
+        "turn": 3, "side_conditions": {"tailwind": 2},
+        "active_pokemon": [
+            {"species": "Dragonite", "current_hp_fraction": 0.47, "boosts": {"atk": -1}},
+            {"species": "Chi-Yu", "current_hp_fraction": 0.82},
+        ],
+        "team": [{"species": "Gyarados", "ability": "Intimidate"}],
+        "opponent_active_pokemon": [
+            {"species": "Gholdengo", "current_hp_fraction": 0.8, "moves": ["makeitrain", "shadowball"]},
+            {"species": "Incineroar", "moves": ["flareblitz", "knockoff", "fakeout", "partingshot"]},
+        ],
+    }
+    provider = FakeProvider(ProviderError("budget"), ProviderError("budget"))
+    decision = _agent(provider).choose_action(_state(legal, observation=observation), POKEMON)
+    assert decision.action["slot_0"] == {"type": "switch", "species": "Gyarados"}
+    assert decision.action["slot_1"] == {"type": "move", "move_id": "darkpulse", "target": 1}
+
+
+def test_pokemon_cpu_uses_visible_intimidate_while_scoring_switches():
+    from examples.llm.pokemon_tactics import TurnScore
+
+    view = {
+        "active_pokemon": [{"species": "Dragonite"}, {"species": "Chi-Yu"}],
+        "opponent_active_pokemon": [{"species": "Incineroar", "moves": ["flareblitz"]}, None],
+        "team": [{"species": "Gyarados", "ability": "Intimidate"}],
+    }
+    turn = TurnScore(view, [], frozenset())
+    entrant, = turn.options({"options": [_switch("Gyarados")]}, 0)
+    partner, = turn.options({"options": [_move("darkpulse", [1])]}, 1)
+    without_intimidate = TurnScore({**view, "team": [{"species": "Gyarados"}]}, [], frozenset())
+    comparison, = without_intimidate.options({"options": [_switch("Gyarados")]}, 0)
+    assert all(lower < original for lower, original in zip(
+        turn.threaten(0, (entrant, partner)), without_intimidate.threaten(0, (comparison, partner)), strict=True,
+    ))
+
+
+def test_pokemon_tracks_a_weakened_voluntary_switch_without_counting_faints_or_retries():
+    from examples.llm.pokemon_tactics import OpponentPivots
+
+    tracker = OpponentPivots()
+    active = [{"species": "Landorus-Therian", "current_hp_fraction": 0.28},
+              {"species": "Tornadus", "current_hp_fraction": 0.13}]
+    assert tracker.observe({"turn": 2, "opponent_active_pokemon": active}) == 0
+    later = {"turn": 3, "opponent_active_pokemon": [{"species": "Gholdengo"}, {"species": "Incineroar"}],
+             "opponent_team": [active[0], {**active[1], "fainted": True}]}
+    assert tracker.observe(later) == 1
+    assert tracker.observe(later) == 1
+
+
+def test_pokemon_cpu_favors_coverage_when_a_weakened_foe_is_likely_to_switch():
+    from examples.llm.pokemon_tactics import TurnScore
+
+    view = {"active_pokemon": [{"species": "Thundurus"}, {}],
+            "opponent_active_pokemon": [{"species": "Gyarados", "current_hp_fraction": 0.2}, {}]}
+    reserves = [{"species": "Landorus-Therian"}]
+    fresh = TurnScore(view, reserves, frozenset())
+    learned = TurnScore(view, reserves, frozenset(), weakened_switches=2)
+    electricity, poison = fresh.options({"options": [_move("thunderbolt", [1]), _move("sludgebomb", [1])]}, 0)
+    partner, = fresh.options({"options": [PASS]}, 1)
+
+    def relative_value(turn):
+        return (turn.reply_adjusted_value((poison, partner), 0, 0.85, poison.hits[0], 0.2)
+                - turn.reply_adjusted_value((electricity, partner), 0, 0.85, electricity.hits[0], 0.2))
+
+    assert relative_value(learned) > relative_value(fresh) > 0
+
+
 def test_pokemon_preview_shows_attack_coverage_and_leaves_lineup_selection_to_sonnet():
     own = [
         {"species": species, "level": 50, "moves": moves}

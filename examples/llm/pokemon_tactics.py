@@ -11,6 +11,8 @@ from .pokemon_strategy import (
 _BREAKS_PROTECT = {"feint", "hyperspacefury", "hyperspacehole", "phantomforce", "shadowforce"}
 _GRASSY_WEAKENED = {"earthquake", "bulldoze", "magnitude"}
 _BLOCKS_PRIORITY = {"armortail", "dazzling", "queenlymajesty"}
+_BLOCKS_INTIMIDATE = {"clearbody", "whitesmoke", "fullmetalbody", "hypercutter", "innerfocus", "oblivious",
+                      "owntempo", "scrappy"}
 _TAUNT_TARGETS = SPEED_CONTROL | DISRUPTION | {"swordsdance", "nastyplot", "dragondance", "calmmind",
                                              "bulkup", "recover", "roost", "followme", "ragepowder"}
 
@@ -41,6 +43,48 @@ def _hp(mon: dict) -> float:
     if isinstance(current, (int, float)) and isinstance(maximum, (int, float)) and maximum > 0:
         return max(0.0, min(1.0, current / maximum))
     return 1.0
+
+
+class OpponentPivots:
+    """Count observed turns where a weakened foe left the field alive."""
+
+    def __init__(self):
+        self.turn: int | None = None
+        self.active: dict[str, float] = {}
+        self.weakened_switches = 0
+
+    def observe(self, view: dict) -> int:
+        turn = view.get("turn")
+        if type(turn) is not int or not isinstance(view.get("opponent_active_pokemon"), list):
+            return self.weakened_switches
+        active = {_species(mon): _hp(mon) for mon in _records(view["opponent_active_pokemon"]) if _species(mon)}
+        if self.turn == turn - 1:
+            living_reserves = {_species(mon) for mon in _records(view.get("opponent_team"))
+                               if mon.get("revealed") is not False and _hp(mon) and not mon.get("active")}
+            self.weakened_switches += sum(
+                0 < hp <= 0.45 and name not in active and name in living_reserves for name, hp in self.active.items()
+            )
+        self.turn, self.active = turn, active
+        return self.weakened_switches
+
+
+def _intimidated(mon: dict, entries: int) -> dict:
+    ability = ability_id(mon)
+    if (not entries or ability in _BLOCKS_INTIMIDATE
+            or showdown_id(str(mon.get("item") or "")) == "clearamulet"):
+        return mon
+    shifts = dict(mon.get("boosts") or {})
+    for _ in range(entries):
+        attack = shifts.get("atk", 0)
+        if ability in {"contrary", "guarddog"}:
+            shifts["atk"] = min(6, attack + 1)
+        elif attack > -6:
+            shifts["atk"] = attack - 1
+            if ability == "defiant":
+                shifts["atk"] = min(6, attack + 1)
+            elif ability == "competitive":
+                shifts["spa"] = min(6, shifts.get("spa", 0) + 2)
+    return {**mon, "boosts": shifts}
 
 
 def _stat(mon: dict, name: str) -> float:
@@ -112,11 +156,18 @@ def _damage(user: dict, foe: dict, move: list, spread: bool, weather: str, move_
     level = user.get("level") or 50
     if grassy:
         power *= grassy_terrain_factor(move_id, kind, user, foe)
-    base = (((2 * level / 5 + 2) * power * _stat(user, offense) / _stat(foe, defense)) / 50 + 2)
+    attack_stat, defense_stat = _stat(user, offense), _stat(foe, defense)
+    guaranteed_crit = move_id in _dex().get("guaranteed_critical", ())
+    if guaranteed_crit:
+        if (user.get("boosts") or {}).get(offense, 0) < 0:
+            attack_stat = _stat({**user, "boosts": {}}, offense)
+        if (foe.get("boosts") or {}).get(defense, 0) > 0:
+            defense_stat = _stat({**foe, "boosts": {}}, defense)
+    base = (((2 * level / 5 + 2) * power * attack_stat / defense_stat) / 50 + 2)
     hit_count = _dex().get("multi_hit", {}).get(move_id, 1)
     if isinstance(hit_count, list):
         hit_count = 3.1 if hit_count == [2, 5] else sum(hit_count) / len(hit_count)
-    critical = 1.5 if move_id in _dex().get("guaranteed_critical", ()) else 1
+    critical = 1.5 if guaranteed_crit else 1
     stab = 1.5 if kind in pokemon_types(user) else 1.0
     burn = 0.5 if physical and user.get("status") == "brn" and ability_id(user) != "guts" else 1.0
     weather_effect = 1.0
@@ -147,7 +198,7 @@ class Option:
 
 class TurnScore:
     def __init__(self, view: dict, reserves: list[dict], recent_protect: frozenset[str],
-                 newly_active: frozenset[str] = frozenset()):
+                 newly_active: frozenset[str] = frozenset(), weakened_switches: int = 0):
         self.own = [mon or {} for mon in view["active_pokemon"]]
         self.foes = [mon or {} for mon in view["opponent_active_pokemon"]]
         team = view.get("team") or ()
@@ -164,6 +215,7 @@ class TurnScore:
         self.protect = [protect_known(mon) for mon in self.foes]
         self.recent_protect = recent_protect
         self.newly_active = newly_active
+        self.weakened_switches = weakened_switches
 
     def blocks_priority(self, foe: dict) -> bool:
         return (any(_hp(mon) and ability_id(mon) in _BLOCKS_PRIORITY for mon in self.foes)
@@ -214,7 +266,8 @@ class TurnScore:
                 reserve_hits = ()
                 if (spread or target in {1, 2}) and power and (name != "fakeout" or first_active_turn):
                     reserve_hits = tuple(
-                        _damage(user, reserve, move, spread and sum(bool(_hp(mon)) for mon in self.foes) > 1,
+                        _damage(_intimidated(user, int(ability_id(reserve) == "intimidate")), reserve, move,
+                                spread and sum(bool(_hp(mon)) for mon in self.foes) > 1,
                                 self.weather, name, grassy=self.grassy)
                         for reserve in self.reserves
                     )
@@ -265,6 +318,7 @@ class TurnScore:
         foe = self.foes[position]
         if not _hp(foe):
             return 0.0, 0.0
+        foe = _intimidated(foe, sum(bool(order.switch) and ability_id(order.incoming) == "intimidate" for order in pair))
         known = [(name, self.moves[name]) for name in _move_ids(foe) if name in self.moves]
         priors = [("", [kind, category, 80, 0, None, True]) for kind in pokemon_types(foe) for category in ("Physical", "Special")]
         moves = known if len(known) == 4 else [*known, *priors]
@@ -276,6 +330,14 @@ class TurnScore:
     def score(self, pair: tuple[Option, Option], threats: tuple) -> float:
         score = sum(order.utility for order in pair)
         own_hp = tuple(_hp(order.incoming) for order in pair)
+        for j, order in enumerate(pair):
+            # Preserve a weakened reserve when the incoming slot can absorb both
+            # estimated hits and its partner can still threaten meaningful damage.
+            outgoing_hp = _hp(self.own[j])
+            if (order.switch and 0 < outgoing_hp <= 0.5 and outgoing_hp < own_hp[j]
+                    and sum(row[j] for row in threats) < 0.75 * own_hp[j]
+                    and max(pair[1 - j].hits) >= 0.5):
+                score += 0.55 * (1 - outgoing_hp)
         for i, foe in enumerate(self.foes):
             remaining = _hp(foe)
             damage = sum(order.hits[i] for order in pair)
@@ -327,7 +389,9 @@ class TurnScore:
             ), key=lambda row: self.hit_value(row[0], _hp(row[1])))
             switch_value = self.hit_value(switch_damage, _hp(reserve))
             if switch_value < self.hit_value(damage, remaining):
-                chance_switch = (0.12 if reserve.get("preview_only") else 0.24) * pressure
+                base = 0.12 if reserve.get("preview_only") else 0.24
+                recent_pattern = 0.10 * min(self.weakened_switches, 2) if remaining <= 0.45 else 0.0
+                chance_switch = (base + recent_pattern) * pressure
         return (1 - chance_protect - chance_switch) * stay + chance_protect * protect_value + chance_switch * switch_value
 
     def speed_order(self, mon: dict, conditions: set[str]) -> float:
@@ -336,7 +400,7 @@ class TurnScore:
 
 def rank_pairs(
     view: dict, slots: list[dict], *, count: int = 3, opponent_preview: tuple[str, ...] = (),
-    recent_protect: frozenset[str] = frozenset(), newly_active: frozenset[str] = frozenset(),
+    recent_protect: frozenset[str] = frozenset(), newly_active: frozenset[str] = frozenset(), weakened_switches: int = 0,
 ) -> list[dict]:
     if len(slots) != 2 or any(
         not isinstance(view.get(key), list) or len(view[key]) != 2
@@ -344,7 +408,7 @@ def rank_pairs(
         for key in ("active_pokemon", "opponent_active_pokemon")
     ):
         return []
-    turn = TurnScore(view, switch_candidates(view, opponent_preview), recent_protect, newly_active)
+    turn = TurnScore(view, switch_candidates(view, opponent_preview), recent_protect, newly_active, weakened_switches)
     menu = [turn.options(slot, index) for index, slot in enumerate(slots)]
     scored = []
     threats = {}
