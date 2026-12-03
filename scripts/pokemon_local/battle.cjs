@@ -125,10 +125,14 @@ function sideConditions(side) {
 function collectReveals(log, publicFacts) {
   for (const line of log) {
     const [, event, label, value] = line.split("|");
-    if (!["move", "-ability", "-item", "-enditem"].includes(event) || !/^p[12][ab]: /.test(label)) continue;
+    if (!["move", "switch", "drag", "-ability", "-item", "-enditem"].includes(event) || !/^p[12][ab]: /.test(label)) continue;
     const key = label.slice(0, 2) + ":" + toID(label.slice(5));
     const known = publicFacts.get(key) || { moves: new Set() };
-    if (event === "move") known.moves.add(toID(value));
+    if (event === "move") {
+      known.lastMove = toID(value);
+      known.moves.add(known.lastMove);
+    }
+    if (event === "switch" || event === "drag") delete known.lastMove;
     if (event === "-ability") known.ability = value;
     if (event === "-item") known.item = value;
     if (event === "-enditem") delete known.item;
@@ -143,12 +147,14 @@ function summary(mon, known = {}, own = false) {
     species: id, types: mon.getTypes(), current_hp_fraction: hp(mon), level: mon.level,
     active: mon.isActive, fainted: mon.fainted, status: mon.status, boosts: { ...mon.boosts },
     moves: own ? mon.moveSlots.map((move) => move.id) : Array.from(known.moves || []),
+    last_move: known.lastMove,
     item: own ? mon.getItem().name : known.item,
     ability: own ? mon.getAbility().name : known.ability,
     revealed: true,
   };
   if (own) Object.assign(info, {
     current_hp: mon.hp, max_hp: mon.maxhp, stats: mon.storedStats, active_turns: mon.activeTurns,
+    grounded: mon.isGrounded() === true, protect_stall_counter: mon.volatiles.stall?.counter ?? 1,
   });
   return info;
 }
@@ -394,7 +400,15 @@ async function run() {
     }
   }
   const result = battle.winner === agentName ? "win" : battle.winner ? "loss" : "tie";
-  emit({ result, turns: Math.min(battle.turn, limit), reached_limit: !battle.ended, repairs, moves: counts });
+  let openingKoMargin = 0;
+  for (const event of battle.log) {
+    if (event === "|turn|3") break;
+    if (event.startsWith("|faint|")) openingKoMargin += event.slice(7, 9) === agentName ? -1 : 1;
+  }
+  emit({
+    result, turns: Math.min(battle.turn, limit), reached_limit: !battle.ended, repairs,
+    moves: counts, opening_ko_margin: openingKoMargin,
+  });
 }
 
 run().then(() => process.stdin.destroy(), (error) => {

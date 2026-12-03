@@ -9,7 +9,10 @@ GAME_TYPE = "pokemon_vgc_doubles_draft"
 HAZARDS = {"stealthrock", "spikes", "stickyweb", "toxicspikes", "stoneaxe", "ceaselessedge"}
 REMOVAL = {"rapidspin", "mortalspin", "defog", "tidyup", "courtchange"}
 SPEED_CONTROL = {"tailwind", "trickroom", "icywind", "electroweb", "thunderwave", "stringshot", "bulldoze"}
+PROTECT_MOVES = {"protect", "detect", "spikyshield", "kingsshield", "banefulbunker", "silktrap", "burningbulwark"}
 PIVOTS = {"uturn", "voltswitch", "flipturn", "partingshot", "chillyreception"}
+DISRUPTION = {"fakeout", "encore", "taunt", "spore", "willowisp", "thunderwave", "disable", "imprison",
+              "yawn", "wideguard", "snarl", "haze", "clearsmog", "partingshot"}
 SPREAD_TARGETS = {"all", "allAdjacent", "allAdjacentFoes"}
 _IMMUNE_ABILITY = {
     "levitate": "Ground", "flashfire": "Fire", "waterabsorb": "Water", "stormdrain": "Water",
@@ -24,25 +27,35 @@ STRATEGY = {
         "Draft a coherent doubles team. Balance physical and special pressure, defensive switches, "
         "and support like Fake Out, redirection, Protect and speed control. Find a potential closer "
         "and a backup closer. Read the actual cards' levels, moves, items and abilities. Cover shared "
-        "weaknesses with useful pivots or resists; prioritize teams with a speed-control plan and "
-        "answers to strong opposing picks. Treat hazards and removal as matchup-dependent."
+        "weaknesses with useful pivots or resists; prioritize a speed-control plan and answers to opposing picks. "
+        "Use the draft board as a shortlist. A lower-tier or unfamiliar card can be the best pick if its actual set "
+        "fills a missing role or completes a strong pairing. Pair disruption with attackers that exploit the opening."
     ),
     "team_preview": (
         "Pick four with complementary roles and choose two coordinated leads. Opposing roster members "
         "are candidates; their chosen four and leads are private. Scan all six on both sides. Check "
-        "which opposing lead can score an immediate KO even after Fake Out or redirection. Bring "
-        "a safe switch-in and a developed answer to likely speed control and threats. Choose a primary "
+        "which opposing lead can score an immediate KO even after Fake Out or redirection. Use the "
+        "opening risk table to compare leads. Bring a safe switch-in and an answer to likely speed control. "
+        "Choose a lead pair with a specific first-turn plan, such as Fake Out plus a KO or Tailwind. Choose a primary "
         "and backup closer; keep the primary in reserve if leading it exposes it to a likely check."
     ),
     "moving": (
         "Plan both actions together. Keep your closer in reserve while key checks remain; pivot to "
         "a backup closer if the matchup changes. Scout unrevealed items and moves via safe pivots and "
         "track confirmed reveals. When ahead, favor reliable KOs and keep useful reserves. When behind, "
-        "take a calculated risk if safer lines leave no path to win. Check the displayed attack "
+        "take a calculated risk if safer lines leave no path to win. When a target is threatened, "
+        "compare what your two moves accomplish if it stays, uses Protect, or switches into a likely "
+        "reserve. If both attacks can be blocked together, pressure its partner or pivot into the expected switch. "
+        "Name the opponent action you need to stop and what your partner gains. Use Fake Out to deny a key attack "
+        "or setup, Taunt against Tailwind or Trick Room, Encore after confirmed Protect, and Wide Guard when "
+        "spread damage is their strongest line. Check priority blockers, immunities and move order before committing. "
+        "Check the displayed attack "
         "multipliers before picking targets and account for Encore after setup. Judge effective move "
         "order using priority, Tailwind, Trick Room, paralysis and boosts. Use Stealth Rock, Spikes or "
         "Sticky Web when expected switches or specific KO thresholds justify the turn; remove hazards "
-        "when they threaten the remaining plan. Compare with immediate pressure, Protect, and speed "
+        "when they threaten the remaining plan. Grassy Terrain weakens Earthquake, Bulldoze and Magnitude "
+        "against grounded targets and boosts grounded users' Grass attacks. Consecutive Protect is unreliable. "
+        "Compare hazards with immediate pressure, Protect, and speed "
         "control. Treat preview candidates separately from Pokémon and sets confirmed in battle."
     ),
 }
@@ -121,7 +134,8 @@ def _role_summary(mon: dict) -> dict:
     moves = _move_ids(mon)
     dex = _dex()
     summary = {}
-    for label, choices in (("hazards", HAZARDS), ("removal", REMOVAL), ("speed_control", SPEED_CONTROL), ("pivot", PIVOTS)):
+    for label, choices in (("hazards", HAZARDS), ("removal", REMOVAL), ("speed_control", SPEED_CONTROL),
+                           ("pivot", PIVOTS), ("disruption", DISRUPTION)):
         matching = [move for move in moves if move in choices]
         if matching:
             summary[label] = matching
@@ -140,9 +154,9 @@ def _compact(mon: dict, fields: tuple[str, ...]) -> dict:
 _CARD_FIELDS = ("card_id", "species", "types", "level", "item", "ability", "moves", "base_speed")
 _BATTLER = (
     "species", "current_hp_fraction", "current_hp", "max_hp", "status", "item", "ability", "types", "moves",
-    "active", "fainted", "boosts", "stats", "level", "is_terastallized", "tera_type",
+    "active", "fainted", "boosts", "stats", "level", "is_terastallized", "tera_type", "last_move",
 )
-_FIELD = ("turn", "weather", "fields", "side_conditions", "opponent_side_conditions")
+_FIELD = ("turn", "weather", "terrain", "fields", "side_conditions", "opponent_side_conditions")
 
 
 def _card_row(card: dict) -> list:
@@ -156,7 +170,10 @@ def _card_row(card: dict) -> list:
 def compact_choices(prompt: dict, phase: str) -> dict:
     """Keep actionable IDs and slots while dropping duplicated raw state."""
     if phase == "draft":
-        return {"legal_action_ids": [action["action_id"] for action in prompt["legal_actions"]]}
+        choices = {"legal_action_ids": [action["action_id"] for action in prompt["legal_actions"]]}
+        if board := prompt.get("draft_board"):
+            choices["draft_board"] = board
+        return choices
     if phase != "moving" or "slots" not in prompt:
         return prompt
     slots = []
@@ -197,6 +214,15 @@ def compact_choices(prompt: dict, phase: str) -> dict:
             " CPU suggestions are ordered estimates from visible information. Consider the full legal menu, "
             "opposing alternatives, and your endgame plan before choosing."
         )
+    if replies := prompt.get("opponent_reply_context"):
+        compact["opponent_reply_context"] = replies
+        compact["instructions"] += (
+            " Preview-only reserves are possible picks. A null Protect flag means its moveset is incomplete."
+        )
+    if recent := prompt.get("recent_protect_users"):
+        compact["attempted_protect_last_turn"] = recent
+    if entrants := prompt.get("newly_active"):
+        compact["newly_active_since_last_decision"] = entrants
     return compact
 
 
@@ -214,9 +240,10 @@ class MatchKnowledge:
         available = _records(observation.get("available_cards"))
         data = {}
         if phase == "draft":
-            rosters = observation.get("rosters") or {}
-            own = _records(rosters.get(agent_id))
-            opposing = [card for key, roster in rosters.items() if key != agent_id for card in _records(roster)]
+            rosters = observation.get("rosters")
+            if isinstance(rosters, dict):
+                own = _records(rosters.get(agent_id)) or own
+                opposing = [card for key, roster in rosters.items() if key != agent_id for card in _records(roster)] or opposing
             data["card_fields"] = _CARD_FIELDS
             data["available_cards"] = list(map(_card_row, available))
             data["your_roster"] = list(map(_card_row, own))

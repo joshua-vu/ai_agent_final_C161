@@ -15,6 +15,8 @@ const snapshot = {
     entry.id,
     [entry.type, entry.category, entry.basePower, entry.priority, entry.target, entry.accuracy],
   ])),
+  multi_hit: Object.fromEntries(moves.filter((entry) => entry.multihit).map((entry) => [entry.id, entry.multihit])),
+  guaranteed_critical: moves.filter((entry) => entry.willCrit).map((entry) => entry.id),
   effectiveness: Object.fromEntries(types.map((attack) => [
     attack.name,
     Object.fromEntries(types.map((defense) => [

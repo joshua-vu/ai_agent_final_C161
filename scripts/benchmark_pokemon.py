@@ -18,7 +18,9 @@ from dotenv import load_dotenv
 
 from altruagent import DecisionContext, GameState, LegalAction
 from examples.llm.pokemon import doubles_choice
-from examples.llm.pokemon_strategy import GAME_TYPE
+from examples.llm.pokemon_draft import draft_board
+from examples.llm.pokemon_strategy import GAME_TYPE, _species
+from examples.llm.pokemon_tactics import preview_matchups
 from examples.llm.providers import ANTHROPIC_BASE_URL, SONNET_MODEL, ProviderError, SonnetProvider
 from examples.llm_agent import LLMAgent
 
@@ -87,7 +89,10 @@ class SonnetBudget:
                     self.unconfirmed += upper_estimate
 
 
-def match(seed: int, seat: int, mode: str, provider: SonnetProvider | None, phases: set[str]) -> dict:
+def match(
+    seed: int, seat: int, mode: str, provider: SonnetProvider | None, phases: set[str], *, preview_leads: bool = False,
+    ranked_draft: bool = False,
+) -> dict:
     agent_name = f"p{seat + 1}"
     session = f"local-{seed}-{seat}"
     context = DecisionContext(session, None, GAME_TYPE, agent_name, seat_position=seat)
@@ -95,6 +100,7 @@ def match(seed: int, seat: int, mode: str, provider: SonnetProvider | None, phas
     player = LLMAgent(provider, log=log.append) if provider else None
     count = Counter()
     failures = Counter()
+    opponent_preview = ()
     started = time.monotonic()
     child_env = {key: value for key, value in os.environ.items() if key in {"PATH", "NODE_PATH", "SYSTEMROOT"}}
     with subprocess.Popen(
@@ -114,13 +120,28 @@ def match(seed: int, seat: int, mode: str, provider: SonnetProvider | None, phas
                 answer = event.pop("fallback")
                 count["decisions"] += 1
                 phase = event["phase"]
+                if phase == "draft" and ranked_draft:
+                    legal = {action["action_id"]: action for action in event["legal_actions"]["actions"]}
+                    ranking = draft_board(event["observation"], agent_name, list(legal))
+                    if ranking:
+                        pick = legal[ranking[0]["action_id"]]["input"]["action"]
+                        count["draft_pick_changes"] += pick != answer
+                        answer = pick
+                if phase == "team_preview":
+                    opponent_preview = tuple(_species(mon) for mon in event["observation"]["opponent_roster"])
+                    if preview_leads:
+                        matchups = preview_matchups(event["observation"], answer["bring"]) or {}
+                        ranks = matchups.get("opening", {}).get("risk_by_lead_pair", [])
+                        if ranks:
+                            count["opening_lead_changes"] += set(answer["leads"]) != set(ranks[0]["leads"])
+                            answer = {**answer, "leads": ranks[0]["leads"]}
                 if player and phase in phases or mode == "tactical" and phase == "moving":
                     state = GameState.from_mcp_state({
                         **event, "is_current_actor": True, "session_id": session, "status": "in_progress",
                     })
                 if mode == "tactical" and phase == "moving":
                     legal = state.legal_actions[0]
-                    choice = doubles_choice(legal, state)
+                    choice = doubles_choice(legal, state, opponent_preview=opponent_preview)
                     if choice.prompt["cpu_suggestions"]:
                         answer = choice.fallback()
                         count["tactical_decisions"] += 1
@@ -152,6 +173,8 @@ def main() -> int:
     parser.add_argument("--games", type=int, default=20, help="Run each seed with both seats before moving to the next.")
     parser.add_argument("--seed", type=int, default=161)
     parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--preview-leads", action="store_true", help="Choose CPU leads by opening risk within the same four.")
+    parser.add_argument("--ranked-draft", action="store_true", help="Draft using the agent's ranked board.")
     parser.add_argument("--budget-usd", type=Decimal, default=Decimal("0"))
     parser.add_argument("--max-calls", type=int, default=0)
     parser.add_argument("--sonnet-phases", nargs="+", choices=PHASES, default=PHASES,
@@ -159,6 +182,10 @@ def main() -> int:
     args = parser.parse_args()
     if min(args.games, args.workers) < 1 or not 0 <= args.seed < 2**32:
         parser.error("Use a positive game and worker count and a 32-bit unsigned starting seed.")
+    if args.preview_leads and args.mode != "tactical":
+        parser.error("--preview-leads requires --mode tactical.")
+    if args.ranked_draft and args.mode != "tactical":
+        parser.error("--ranked-draft requires --mode tactical.")
     if args.mode == "sonnet" and (not args.budget_usd.is_finite() or args.budget_usd <= 0 or args.max_calls < 1):
         parser.error("Sonnet needs positive --budget-usd and --max-calls limits.")
     run_args = [((args.seed + index // 2) % 2**32, index % 2) for index in range(args.games)]
@@ -175,13 +202,15 @@ def main() -> int:
         outcomes = Counter()
         totals = Counter()
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
-            futures = [pool.submit(match, seed, seat, args.mode, provider, set(args.sonnet_phases))
+            futures = [pool.submit(match, seed, seat, args.mode, provider, set(args.sonnet_phases),
+                                   preview_leads=args.preview_leads, ranked_draft=args.ranked_draft)
                        for seed, seat in run_args]
             for future in futures:
                 result = future.result()
                 print(json.dumps({"mode": args.mode, **result}), flush=True)
                 outcomes[result["result"]] += 1
-                for key in ("decisions", "tactical_decisions", "sonnet_decisions", "heuristic_by_design", "fallbacks", "repairs", "reached_limit"):
+                for key in ("decisions", "tactical_decisions", "sonnet_decisions", "heuristic_by_design", "fallbacks",
+                            "repairs", "reached_limit", "opening_lead_changes", "draft_pick_changes"):
                     totals[key] += result.get(key, 0)
         summary = {"mode": args.mode, "games": args.games, **dict(outcomes), **dict(totals)}
         if budget:

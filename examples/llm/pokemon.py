@@ -20,8 +20,8 @@ from altruagent import GameState, LegalAction
 from examples import smoke_agent
 
 from .base import Choice, InvalidChoice, object_schema
-from .pokemon_strategy import SPREAD_TARGETS, _dex, attack_multiplier, showdown_id
-from .pokemon_tactics import preview_matchups, rank_pairs
+from .pokemon_strategy import SPREAD_TARGETS, _dex, _species, attack_multiplier, showdown_id
+from .pokemon_tactics import preview_matchups, protect_known, rank_pairs, switch_candidates
 
 
 def lineup_choice(action: LegalAction, state: GameState) -> Choice:
@@ -42,6 +42,12 @@ def lineup_choice(action: LegalAction, state: GameState) -> Choice:
     observation = state.raw.get("observation")
     if isinstance(observation, dict) and (matchups := preview_matchups(observation, roster)):
         prompt["preview_matchups"] = matchups
+        ratings = matchups["opening"].get("risk_by_lead_pair", [])
+        current = next((row for row in ratings if set(row["leads"]) == set(fallback["leads"])), None)
+        if current and current["plausible_double_ko_against"]:
+            safer = next((row for row in ratings if set(row["leads"]) <= set(fallback["bring"])), None)
+            if safer and safer["estimated_opening_risk"] < current["estimated_opening_risk"]:
+                fallback = build({**fallback, "leads": safer["leads"]})
 
     return Choice(
         kind="select_lineup",
@@ -130,7 +136,10 @@ def _prompt_option(option: dict, observation: dict, slot: int) -> dict:
     return shown
 
 
-def doubles_choice(action: LegalAction, state: GameState) -> Choice:
+def doubles_choice(
+    action: LegalAction, state: GameState, *, opponent_preview: tuple[str, ...] = (),
+    recent_protect: frozenset[str] = frozenset(), newly_active: frozenset[str] = frozenset(),
+) -> Choice:
     fallback = smoke_agent.choose_action(state, None)  # validates the template
     template = action.input["action"]
     slots = sorted(template["slots"], key=lambda slot: slot.get("slot", 0))
@@ -171,12 +180,24 @@ def doubles_choice(action: LegalAction, state: GameState) -> Choice:
         return {"type": "doubles_turn", "slot_0": slot_0, "slot_1": slot_1}
 
     ranked = []
+    replies = {}
     observation = state.raw.get("observation")
     if isinstance(observation, dict):
         try:
-            ranked = rank_pairs(observation, slots)
+            ranked = rank_pairs(observation, slots, opponent_preview=opponent_preview,
+                                recent_protect=recent_protect, newly_active=newly_active)
             if ranked:
                 fallback = build(ranked[0])
+                replies = {
+                    "possible_reserves": [
+                        {"species": _species(mon), "preview_only": bool(mon.get("preview_only"))}
+                        for mon in switch_candidates(observation, opponent_preview)
+                    ],
+                    "protect_observed_by_opponent_position": [
+                        protect_known(mon) if isinstance(mon, dict) else None
+                        for mon in observation.get("opponent_active_pokemon") or ()
+                    ],
+                }
         except (AttributeError, IndexError, KeyError, TypeError, ValueError, ZeroDivisionError):
             # Older or partial observations can still use the validated template fallback.
             ranked = []
@@ -198,6 +219,9 @@ def doubles_choice(action: LegalAction, state: GameState) -> Choice:
             ],
             "target_legend": template.get("target_legend"),
             "cpu_suggestions": ranked,
+            "opponent_reply_context": replies,
+            "recent_protect_users": sorted(recent_protect),
+            "newly_active": sorted(newly_active),
             "instructions": (
                 "For each of slot_0 and slot_1, pick one option index from that slot's options. "
                 "For a move whose targets list is non-empty, target must be one of those integers; "

@@ -331,6 +331,20 @@ def test_pokemon_draft_pick():
     assert json.loads(prompt["state"])["shared_weaknesses"]["Ice"] == 2
 
 
+def test_pokemon_draft_fallback_uses_legal_board_and_actual_set():
+    observation = {"available_cards": [
+        {"card_id": "a", "species": "Incineroar", "moves": ["Flare Blitz"]},
+        {"card_id": "b", "species": "Ribombee", "moves": ["Tailwind", "Encore", "Moonblast", "Protect"]},
+        {"card_id": "taken", "species": "Rillaboom", "moves": ["Fake Out", "U-turn", "Wood Hammer"]},
+    ], "rosters": {POKEMON.agent_id: [{"species": "Arcanine", "moves": ["Flare Blitz"]}]}}
+    provider = FakeProvider(ProviderError("unavailable"), ProviderError("unavailable"))
+    decision = _agent(provider).choose_action(_state(*_draft("a", "b"), phase="draft", observation=observation), POKEMON)
+    board = provider.prompt()["draft_board"]
+    assert [row["action_id"] for row in board] == ["draft_pick:b", "draft_pick:a"]
+    assert {"special", "speed control", "disruption"} <= set(board[0]["roles"])
+    assert decision.action.action_id == "draft_pick:b"
+
+
 def test_pokemon_strategy_carries_public_preview_and_revealed_moves_between_turns():
     provider = FakeProvider(
         _answer(bring=ROSTER[:4], leads=ROSTER[:2]),
@@ -460,6 +474,164 @@ def test_pokemon_cpu_handles_freeze_dry_water_exception():
         _state(legal, observation=observation), POKEMON
     )
     assert decision.action["slot_0"] == {"type": "move", "move_id": "freezedry", "target": 1}
+
+
+def test_pokemon_preview_flags_both_leads_at_risk_before_they_move():
+    own = [
+        {"species": species, "moves": [move]}
+        for species, move in (
+            ("Chi-Yu", "darkpulse"), ("Ursaluna-Bloodmoon", "bloodmoon"),
+            ("Gyarados", "waterfall"), ("Rillaboom", "woodhammer"),
+        )
+    ]
+    foes = [
+        {"species": species, "moves": [move], "evs": {"spe": 252, "atk": 252}}
+        for species, move in (("Iron Treads", "highhorsepower"), ("Urshifu-Rapid-Strike", "surgingstrikes"))
+    ]
+    bring = [mon["species"] for mon in own]
+    template = _templated("select_lineup", {"type": "select_lineup", "roster": bring})
+    provider = FakeProvider(ProviderError("unavailable"), ProviderError("unavailable"))
+    decision = _agent(provider).choose_action(
+        _state(template, phase="team_preview", observation={"your_roster": own, "opponent_roster": foes}), POKEMON
+    )
+
+    opening = provider.prompt()["preview_matchups"]["opening"]
+    by_leads = {tuple(row["leads"]): row for row in opening["risk_by_lead_pair"]}
+    risky = by_leads[("Chi-Yu", "Ursaluna-Bloodmoon")]
+    assert risky["plausible_double_ko_against"] == [["irontreads", "urshifurapidstrike"]]
+    assert decision.action["leads"] == ["Gyarados", "Rillaboom"]
+    assert decision.action["bring"] == bring
+
+
+def test_pokemon_cpu_avoids_chaining_protect_after_an_accepted_action():
+    first = _doubles([_move("protect", [])], [PASS])
+    second = _doubles([_move("protect", []), _move("bugbuzz", [1])], [PASS])
+    observation = {
+        "turn": 1, "active_pokemon": [{"species": "Ribombee", "current_hp_fraction": 0.25}, None],
+        "opponent_active_pokemon": [{"species": "Gholdengo", "moves": ["makeitrain"]}, None],
+    }
+    provider = FakeProvider(ProviderError("unavailable"), ProviderError("unavailable"))
+    player = _agent(provider)
+    assert player.choose_action(_state(first, observation=observation), POKEMON).action["slot_0"]["move_id"] == "protect"
+    player.on_action_result({"accepted": True}, POKEMON)
+    decision = player.choose_action(_state(second, observation={**observation, "turn": 2}), POKEMON)
+    assert decision.action["slot_0"]["move_id"] == "bugbuzz"
+    assert provider.prompt()["attempted_protect_last_turn"] == ["ribombee"]
+
+
+def test_pokemon_cpu_grassy_terrain_weakens_earthquake_and_boosts_grass():
+    from examples.llm.pokemon_strategy import _dex
+    from examples.llm.pokemon_tactics import _damage
+
+    use = {"species": "Landorus-Therian", "grounded": False}
+    target = {"species": "Rillaboom", "grounded": True}
+    moves = _dex()["moves"]
+    normal = _damage(use, target, moves["earthquake"], True, "", "earthquake")
+    grassy = _damage(use, target, moves["earthquake"], True, "", "earthquake", grassy=True)
+    assert grassy < normal * 0.6
+    assert _damage(use, target, moves["highhorsepower"], False, "", "highhorsepower", grassy=True) == _damage(
+        use, target, moves["highhorsepower"], False, "", "highhorsepower"
+    )
+    assert _damage(target, use, moves["woodhammer"], False, "", "woodhammer", grassy=True) > _damage(
+        target, use, moves["woodhammer"], False, "", "woodhammer"
+    )
+
+
+@pytest.mark.parametrize("foe,partner,terrain,active_turns,flinch,damage", [
+    ({"species": "Pikachu"}, None, "", 1, True, True),
+    ({"species": "Pikachu", "item": "Covert Cloak"}, None, "", 1, False, True),
+    ({"species": "Gholdengo"}, None, "", 1, False, False),
+    ({"species": "Pikachu"}, {"species": "Farigiraf", "ability": "Armor Tail"}, "", 1, False, False),
+    ({"species": "Pikachu"}, None, "Psychic Terrain", 1, False, False),
+    ({"species": "Pikachu"}, None, "", 2, False, False),
+])
+def test_pokemon_cpu_respects_fake_out_mechanics(foe, partner, terrain, active_turns, flinch, damage):
+    from examples.llm.pokemon_tactics import TurnScore
+
+    turn = TurnScore({
+        "turn": 4, "terrain": terrain,
+        "active_pokemon": [{"species": "Incineroar", "active_turns": active_turns}, None],
+        "opponent_active_pokemon": [foe, partner],
+    }, [], frozenset())
+    option, = turn.options({"options": [{"type": "move", "move_id": "fakeout", "targets": [1]}]}, 0)
+    assert option.flinch is flinch
+    assert bool(option.hits[0]) is damage
+
+
+def test_pokemon_cpu_recognizes_a_fresh_fake_out_user_without_active_turn_metadata():
+    first = _doubles([_move("moonblast", [1])], [PASS])
+    second = _doubles([_move("fakeout", [1, 2]), _move("flareblitz", [1, 2])], [PASS])
+    observation = {"turn": 3, "active_pokemon": [{"species": "Flutter Mane"}, None],
+                   "opponent_active_pokemon": [{"species": "Urshifu-Rapid-Strike", "moves": ["surgingstrikes"]},
+                                               {"species": "Pelipper"}]}
+    provider = FakeProvider(*[ProviderError("unavailable") for _ in range(4)])
+    player = _agent(provider)
+    player.choose_action(_state(first, observation=observation), POKEMON)
+    decision = player.choose_action(_state(second, observation={
+        **observation, "turn": 4, "active_pokemon": [{"species": "Incineroar"}, None],
+    }), POKEMON)
+    assert provider.prompt()["newly_active_since_last_decision"] == ["incineroar"]
+    assert decision.action["slot_0"] == {"type": "move", "move_id": "fakeout", "target": 1}
+
+
+def test_pokemon_archaludon_body_press_uses_defense_boost():
+    from examples.llm.pokemon_strategy import _dex
+    from examples.llm.pokemon_tactics import _damage
+
+    defender = {"species": "Incineroar"}
+    archaludon = {"species": "Archaludon"}
+    body_press = _dex()["moves"]["bodypress"]
+    base = _damage(archaludon, defender, body_press, False, "", "bodypress")
+    boosted = {**archaludon, "boosts": {"def": 2, "atk": -1}}
+    assert _damage(boosted, defender, body_press, False, "", "bodypress") > 1.9 * base
+
+
+def test_pokemon_cpu_splits_damage_against_observed_protect():
+    legal = _doubles(
+        [_move("flareblitz", [1, 2]), _move("knockoff", [1, 2])],
+        [_move("moonblast", [1, 2]), _move("shadowball", [1, 2])],
+    )
+    observation = {
+        "turn": 4,
+        "active_pokemon": [
+            {"species": "Incineroar", "current_hp_fraction": 0.2},
+            {"species": "Flutter Mane", "current_hp_fraction": 0.2},
+        ],
+        "opponent_active_pokemon": [
+            {"species": "Garchomp", "moves": ["protect"]},
+            {"species": "Landorus-Therian", "current_hp_fraction": 0.65, "moves": ["tackle", "rest", "taunt", "toxic"]},
+        ],
+    }
+    provider = FakeProvider(ProviderError("budget"), ProviderError("budget"))
+    decision = _agent(provider).choose_action(_state(legal, observation=observation), POKEMON)
+    assert decision.action["slot_0"]["target"] == 2
+    assert decision.action["slot_1"]["target"] == 1
+    assert provider.prompt()["opponent_reply_context"]["protect_observed_by_opponent_position"] == [True, False]
+
+
+def test_pokemon_cpu_prepares_for_a_revealed_switch_in():
+    legal = _doubles(
+        [_move("thunderbolt", [1, 2]), _move("sludgebomb", [1, 2])],
+        [_move("wildcharge", [1, 2]), _move("closecombat", [1, 2])],
+    )
+    observation = {
+        "turn": 4,
+        "active_pokemon": [{"species": "Thundurus"}, {"species": "Iron Hands"}],
+        "opponent_active_pokemon": [
+            {"species": "Gyarados", "current_hp_fraction": 0.1, "moves": ["waterfall", "taunt", "icefang", "earthquake"]},
+            {"species": "Tornadus", "current_hp_fraction": 0.3},
+        ],
+        "opponent_team": {
+            "reserve": {"species": "Landorus-Therian", "revealed": True},
+            "fainted": {"species": "Pikachu", "fainted": True, "revealed": True},
+        },
+    }
+    provider = FakeProvider(ProviderError("budget"), ProviderError("budget"))
+    decision = _agent(provider).choose_action(_state(legal, observation=observation), POKEMON)
+    assert decision.action["slot_0"] == {"type": "move", "move_id": "sludgebomb", "target": 1}
+    assert provider.prompt()["opponent_reply_context"]["possible_reserves"] == [
+        {"species": "landorustherian", "preview_only": False},
+    ]
 
 
 def test_pokemon_preview_shows_attack_coverage_and_leaves_lineup_selection_to_sonnet():

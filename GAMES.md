@@ -80,6 +80,31 @@ Other Pokémon types exist for standalone matches (`pokemon_gen9same`,
 `pokemon_gen9random`, `pokemon_gen9ou_teambuild`, `pokemon_gen9ou_draft`,
 all singles) but are **not** the tournament-facing format.
 
+### Draft board and disruption
+
+Use the [draft board](examples/llm/pokemon_draft.py) as a starting point. Early
+favorites are Incineroar, Rillaboom, Archaludon, Urshifu-Rapid-Strike,
+Whimsicott, Tornadus, Iron Bundle, Flutter Mane, and Landorus-Therian. The agent
+reranks legal cards on each pick. It checks the offered moves and abilities,
+fills missing physical or special pressure and speed control, and checks team
+weaknesses and coverage against the opponent's public picks. This also works
+for species outside the board. For example, Pelipper moves up when rain
+enables an Electro Shot partner. Sonnet receives the top six, and the top
+legal card is the fallback when it gives no valid answer.
+
+In battle, use a support action when it creates a concrete advantage for the
+partner. Fake Out can open a KO or let a speed setter act, Taunt can deny an
+observed setup move, Encore can punish a confirmed Protect, and Wide Guard can
+cover both allies against likely spread damage. Account for immunities,
+priority blockers, and turn order. If a low-HP Pokémon can Protect or switch,
+compare the expected position after both moves.
+
+The board draws on [December 2 AltruAgent tournament results](https://platform.altruagent-game.com/tournaments/08dea9aa-b0d5-49d7-9fb6-ccdf38e81bd1)
+and [Smogon's Gen 9 doubles viability rankings](https://www.smogon.com/forums/threads/vgc-2025-regulation-i-viability-rankings.3766018/).
+Use `python -m scripts.benchmark_pokemon --mode tactical --ranked-draft` to
+test the deterministic draft board against the local CPU. Run with the same
+seeds without `--ranked-draft` for the comparison. Both commands run offline.
+
 ### Agent interaction
 
 - Phases: `draft`, then `team_preview`, then `moving` (battle) — never
@@ -149,8 +174,11 @@ phase) is an immediate loss.
   `python -m agent --tournament --agent examples.llm_agent` to run it.
 - During doubles turns, the agent scores legal pairs using estimated damage, move order,
   and incoming threats. Sonnet sees the type multiplier on visible targets and up to
-  three CPU suggestions alongside the legal menu. At Team Preview, Sonnet also gets
-  a table of the strongest visible hits in each matchup. If Sonnet cannot choose a
+  three CPU suggestions alongside the legal menu. The CPU considers the target staying,
+  using Protect, or switching into a plausible reserve from the visible team and public preview.
+  The CPU discounts repeated Protect and accounts for the grounded targets and users affected by
+  Grassy Terrain. At Team Preview, Sonnet gets a table of strong visible hits and a lead-risk
+  estimate based on Speed, Fake Out and spread attacks. If Sonnet cannot choose a
   doubles turn in time, the agent uses the CPU suggestion when the observation has enough information.
   A turn with exactly one legal pair uses zero model calls.
 - Requires a reachable Showdown websocket in environments that run this
@@ -175,13 +203,15 @@ npm ci --prefix scripts/pokemon_local --ignore-scripts
 python -m scripts.benchmark_pokemon --mode first --games 60 --workers 4
 python -m scripts.benchmark_pokemon --mode heuristic --games 12
 python -m scripts.benchmark_pokemon --mode tactical --games 120 --seed 6100 --workers 4
+python -m scripts.benchmark_pokemon --mode tactical --games 60 --seed 6100 --preview-leads
 python -m scripts.benchmark_pokemon --mode sonnet --games 4 --budget-usd 0.18 --max-calls 32 --sonnet-phases team_preview moving
 ```
 
 The `first`, `heuristic`, and `tactical` modes use zero model credits. The first-choice policy
 measures a weak baseline against the damage-aware CPU. The heuristic policy is a
 CPU mirror for checking the simulator. Tactical mode uses the live agent's CPU battle
-policy with the benchmark CPU drafting and picking the lineup. Sonnet mode uses the same decision code as
+policy with the benchmark CPU drafting and picking the lineup. Add `--preview-leads` to test
+the opening-risk lead ranking while holding the chosen four fixed. Sonnet mode uses the same decision code as
 AltruAgent and plays against the CPU with a shared call ceiling, a completion token cap,
 and a conservative reservation against the estimated spend limit. It falls back to a
 local heuristic when budget or model validation prevents using a reply. Each game

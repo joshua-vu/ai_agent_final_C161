@@ -64,6 +64,7 @@ from __future__ import annotations
 import inspect
 import json
 import time
+from dataclasses import replace
 from typing import Any, Callable
 
 from dotenv import load_dotenv
@@ -76,7 +77,7 @@ from altruagent import (
     SendMessage,
     WithReasoning,
 )
-from examples.llm import hok, pokemon, pokemon_strategy, redalert
+from examples.llm import hok, pokemon, pokemon_draft, pokemon_strategy, redalert
 from examples.llm.base import AdapterFactory, Choice, InvalidChoice, UnsupportedStructuredAction, object_schema
 from examples.llm.providers import LLMProvider, ProviderError, provider_from_env
 
@@ -161,6 +162,11 @@ class LLMAgent:
         self._round_requests = 0
         self._round_ended = False
         self._pokemon_knowledge = pokemon_strategy.MatchKnowledge()
+        self._pending_protect: tuple[int, frozenset[str]] | None = None
+        self._last_protect: tuple[int, frozenset[str]] | None = None
+        self._active_turn: int | None = None
+        self._active_species: frozenset[str] = frozenset()
+        self._newly_active: frozenset[str] = frozenset()
         self.decision_calls = 0
         self.message_calls = 0
 
@@ -170,23 +176,55 @@ class LLMAgent:
         if _is_realtime(state) or (context.game_type or "") in TEAM_GAMES:
             return self._realtime_player(context).choose_action(state, context)
         self._remember(state)
-        choice = self._action_choice(state)
+        choice = self._action_choice(state, context)
         if choice.kind == "doubles_turn" and len(choice.prompt.get("cpu_suggestions", ())) == 1:
-            return WithReasoning(choice.fallback(), "Played the only available action pair.")
+            action = choice.fallback()
+            self._stage_protect(state, action)
+            return WithReasoning(action, "Played the only available action pair.")
         value, answer = self._ask(choice, state, context, counter="decision_calls")
         if value is None:
             self._log(f"[llm] {choice.kind}: FALLBACK to a default legal action (no valid model answer in time)")
-            return WithReasoning(choice.fallback(), "Fallback: the model gave no valid answer, so a default legal action was played.")
+            action = choice.fallback()
+            self._stage_protect(state, action)
+            return WithReasoning(action, "Fallback: the model gave no valid answer, so a default legal action was played.")
         summary = str(answer.get("reasoning_summary") or "").strip()[:REASONING_CHAR_LIMIT]
         self._log(f"[llm] {choice.kind}: {summary or '(no summary)'}")
+        self._stage_protect(state, value)
         return WithReasoning(value, summary)
 
-    def _action_choice(self, state: GameState) -> Choice:
+    def _stage_protect(self, state: GameState, action: object) -> None:
+        self._pending_protect = None
+        if not isinstance(action, dict) or action.get("type") != "doubles_turn":
+            return
+        view = state.raw.get("observation")
+        if not isinstance(view, dict):
+            return
+        turn = view.get("turn")
+        active = view.get("active_pokemon")
+        if not isinstance(turn, int) or not isinstance(active, list) or len(active) != 2:
+            return
+        users = frozenset(
+            pokemon_strategy._species(mon)
+            for slot, mon in enumerate(active)
+            if isinstance(mon, dict)
+            and action[f"slot_{slot}"].get("move_id") in pokemon_strategy.PROTECT_MOVES
+        )
+        self._pending_protect = turn, users
+
+    def _action_choice(self, state: GameState, context: DecisionContext) -> Choice:
         if not state.legal_actions:
             raise InvalidChoice("choose_action was called with no legal actions.")
         templates = [action for action in state.legal_actions if _is_template(action)]
         if not templates:
-            return _discrete_choice(state.legal_actions)
+            choice = _discrete_choice(state.legal_actions)
+            view = state.raw.get("observation")
+            if context.game_type == pokemon_strategy.GAME_TYPE and state.phase == "draft" and isinstance(view, dict):
+                legal = {action.action_id: action for action in state.legal_actions}
+                ranking = pokemon_draft.draft_board(view, context.agent_id, list(legal))
+                if ranking:
+                    return replace(choice, prompt={**choice.prompt, "draft_board": ranking[:6]},
+                                   fallback=lambda: legal[ranking[0]["action_id"]])
+            return choice
         template_type = templates[0].input["action"].get("type")
         factory = self._adapters.get(template_type)
         if factory is None or len(state.legal_actions) != 1:
@@ -195,6 +233,21 @@ class LLMAgent:
                 "agent has no adapter for; it won't guess a payload. Add an adapter to "
                 "examples/llm_agent.py's STRUCTURED_ADAPTERS (see examples/llm/pokemon.py)."
             )
+        if factory is pokemon.doubles_choice:
+            view = state.raw.get("observation")
+            turn = view.get("turn") if isinstance(view, dict) else None
+            recent = frozenset()
+            if isinstance(turn, int) and self._last_protect and self._last_protect[0] == turn - 1:
+                recent = self._last_protect[1]
+            active = view.get("active_pokemon") if isinstance(view, dict) else None
+            if isinstance(turn, int) and isinstance(active, list) and len(active) == 2:
+                species = frozenset(filter(None, map(pokemon_strategy._species, pokemon_strategy._records(active))))
+                carried = self._newly_active if turn == self._active_turn else frozenset()
+                entered = species - self._active_species if self._active_turn in {turn, turn - 1} else frozenset()
+                self._newly_active = (carried | entered) & species
+                self._active_species, self._active_turn = species, turn
+            return factory(templates[0], state, opponent_preview=self._pokemon_knowledge.preview,
+                           recent_protect=recent, newly_active=self._newly_active if turn == self._active_turn else frozenset())
         return factory(templates[0], state)
 
     def on_action_result(self, result: dict, context: DecisionContext) -> None:
@@ -202,6 +255,12 @@ class LLMAgent:
         player uses it (to learn which orders were refused)."""
         if self._realtime is not None:
             self._realtime.on_action_result(result, context)
+        if self._pending_protect is not None and not result.get("error") and result.get("accepted") is not False:
+            turn, users = self._pending_protect
+            if self._last_protect and self._last_protect[0] == turn:
+                users |= self._last_protect[1]  # a forced replacement may share the turn number
+            self._last_protect = turn, users
+        self._pending_protect = None
 
     def _realtime_player(self, context: DecisionContext) -> Any:
         if self._realtime is None:
